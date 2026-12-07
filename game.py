@@ -28,8 +28,10 @@ COLOR = {"♠": "b", "♣": "b", "♥": "r", "♦": "r"}
 
 
 def bad_hand(hand):
-    """Неудачная раздача: все карты одного цвета или 5+ карт одной масти."""
-    if len({COLOR[c[1]] for c in hand}) == 1:
+    """Неудачная раздача: цвета перекошены (меньше 2 карт какого-то цвета)
+    или 5+ карт одной масти."""
+    blacks = sum(COLOR[c[1]] == "b" for c in hand)
+    if blacks < 2 or blacks > len(hand) - 2:
         return True
     return max(Counter(c[1] for c in hand).values()) >= 5
 
