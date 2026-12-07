@@ -1,0 +1,214 @@
+import random
+
+RANK_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "В", "Д", "К", "Т"]
+SUITS = ["♠", "♥", "♦", "♣"]
+MIN_RANK = {24: "9", 36: "6", 52: "2"}
+
+
+def make_deck(size):
+    start = RANK_ORDER.index(MIN_RANK[size])
+    return [(r, s) for s in SUITS for r in RANK_ORDER[start:]]
+
+
+def rank_val(c):
+    return RANK_ORDER.index(c[0])
+
+
+def cs(c):
+    """Карта -> строка, например '6♥'."""
+    return c[0] + c[1]
+
+
+def parse_card(s):
+    return (s[:-1], s[-1])
+
+
+def sort_hand(hand):
+    return sorted(hand, key=lambda c: (SUITS.index(c[1]), rank_val(c)))
+
+
+class Player:
+    def __init__(self, uid, name):
+        self.id = uid
+        self.name = name
+        self.hand = []
+        self.status_msg = None
+
+
+class Game:
+    """Подкидной дурак на двоих."""
+
+    def __init__(self, gid, size):
+        self.id = gid
+        self.size = size
+        self.players = []
+        self.deck = []
+        self.trump = None
+        self.trump_card = None
+        self.att = 0
+        self.table = []  # список [атакующая карта, бьющая карта или None]
+        self.phase = "wait"  # attack / defend / take
+        self.limit = 6
+        self.finished = False
+
+    # ---------- вспомогательное ----------
+    @property
+    def attacker(self):
+        return self.players[self.att]
+
+    @property
+    def defender(self):
+        return self.players[1 - self.att]
+
+    def player(self, uid):
+        for p in self.players:
+            if p.id == uid:
+                return p
+        return None
+
+    def other(self, p):
+        return self.players[1] if p is self.players[0] else self.players[0]
+
+    @property
+    def actor(self):
+        return self.defender if self.phase == "defend" else self.attacker
+
+    # ---------- старт ----------
+    def start(self):
+        deck = make_deck(self.size)
+        random.shuffle(deck)
+        self.trump_card = deck[0]  # лежит внизу колоды, берётся последней
+        self.trump = deck[0][1]
+        for p in self.players:
+            p.hand = [deck.pop() for _ in range(6)]
+        self.deck = deck
+        best = None
+        for i, p in enumerate(self.players):
+            for c in p.hand:
+                if c[1] == self.trump and (best is None or rank_val(c) < best[0]):
+                    best = (rank_val(c), i)
+        self.att = best[1] if best else random.randrange(2)
+        self._begin_round()
+
+    def _begin_round(self):
+        self.table = []
+        self.limit = min(6, len(self.defender.hand))
+        self.phase = "attack"
+
+    # ---------- правила ----------
+    def beats(self, c, atk):
+        if c[1] == atk[1]:
+            return rank_val(c) > rank_val(atk)
+        return c[1] == self.trump
+
+    def attack_options(self):
+        if self.phase not in ("attack", "take"):
+            return []
+        if len(self.table) >= self.limit:
+            return []
+        a = self.attacker
+        if not self.table:
+            return list(a.hand)
+        ranks = {c[0] for pair in self.table for c in pair if c}
+        return [c for c in a.hand if c[0] in ranks]
+
+    def defend_options(self):
+        if self.phase != "defend":
+            return []
+        atk = self.table[-1][0]
+        return [c for c in self.defender.hand if self.beats(c, atk)]
+
+    def options(self):
+        return self.defend_options() if self.phase == "defend" else self.attack_options()
+
+    # ---------- действия (возвращают (ошибка, события)) ----------
+    def play(self, uid, card):
+        if self.finished:
+            return "Игра окончена", []
+        p = self.player(uid)
+        if p is None or p is not self.actor:
+            return "Сейчас не ваш ход", []
+        if card not in self.options():
+            return "Этой картой нельзя", []
+        p.hand.remove(card)
+
+        if self.phase == "defend":
+            self.table[-1][1] = card
+            ev = [("card", f"{p.name} бьёт: {cs(card)}", card)]
+            self.phase = "attack"
+            if not self.attack_options() or not self.defender.hand:
+                ev += self._end_beaten()
+            return None, ev
+
+        first = not self.table
+        self.table.append([card, None])
+        verb = "ходит" if first else "подкидывает"
+        ev = [("card", f"{p.name} {verb}: {cs(card)}", card)]
+        if self.phase == "take":
+            if not self.attack_options():
+                ev += self._end_take()
+        else:
+            self.phase = "defend"
+        return None, ev
+
+    def take(self, uid):
+        if self.finished:
+            return "Игра окончена", []
+        p = self.player(uid)
+        if self.phase != "defend" or p is not self.defender:
+            return "Сейчас нельзя", []
+        self.phase = "take"
+        ev = [("text", f"{p.name} берёт", None)]
+        if not self.attack_options():
+            ev += self._end_take()
+        return None, ev
+
+    def done(self, uid):
+        """Кнопка «Бито» (после отбоя) или «Готово» (когда соперник берёт)."""
+        if self.finished:
+            return "Игра окончена", []
+        p = self.player(uid)
+        if p is not self.attacker:
+            return "Сейчас не ваш ход", []
+        if self.phase == "take":
+            return None, self._end_take()
+        if self.phase == "attack" and self.table:
+            return None, self._end_beaten()
+        return "Сначала сходите", []
+
+    # ---------- конец раунда ----------
+    def _draw(self):
+        for p in (self.attacker, self.defender):
+            while len(p.hand) < 6 and self.deck:
+                p.hand.append(self.deck.pop())
+
+    def _end_beaten(self):
+        ev = [("text", "Бито ✅", None)]
+        self.table = []
+        self._draw()
+        self.att = 1 - self.att
+        return ev + self._next_round()
+
+    def _end_take(self):
+        d = self.defender
+        for pair in self.table:
+            for c in pair:
+                if c:
+                    d.hand.append(c)
+        self.table = []
+        ev = [("text", f"{d.name} забрал карты", None)]
+        self._draw()
+        return ev + self._next_round()
+
+    def _next_round(self):
+        if not self.deck:
+            empty = [p for p in self.players if not p.hand]
+            if len(empty) == 2:
+                self.finished = True
+                return [("text", "🤝 Ничья!", None)]
+            if len(empty) == 1:
+                self.finished = True
+                w = empty[0]
+                return [("text", f"🏆 {w.name} выиграл!\n🃏 Дурак: {self.other(w).name}", None)]
+        self._begin_round()
+        return []
