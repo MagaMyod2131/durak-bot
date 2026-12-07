@@ -15,7 +15,8 @@ from aiogram.types import (
 )
 from aiohttp import web
 
-from cards import card_image
+import db
+from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
 
 logging.basicConfig(level=logging.INFO)
@@ -31,7 +32,9 @@ HELP = (
     "Играем в дурака 🃏\n\n"
     "/new — создать игру\n"
     "/join КОД — войти в игру по коду\n"
-    "/stop — выйти из игры\n\n"
+    "/stop — выйти из игры\n"
+    "/stats — ваша статистика\n"
+    "/top — таблица лучших\n\n"
     "Создайте игру и отправьте другу ссылку — он нажмёт на неё и сразу окажется в партии."
 )
 
@@ -40,8 +43,8 @@ def nick(user):
     return user.username or user.first_name or str(user.id)
 
 
-def photo(card):
-    return BufferedInputFile(card_image(card), filename="card.png")
+def photo(card, w=170):
+    return BufferedInputFile(card_image(card, w), filename="card.png")
 
 
 async def safe_delete(chat_id, msg_id):
@@ -61,37 +64,24 @@ async def send_events(game, events):
                 await bot.send_message(p.id, text)
 
 
-def table_text(game):
-    if not game.table:
-        return "пусто"
-    parts = []
-    for atk, dfn in game.table:
-        parts.append(f"{cs(atk)} ← {cs(dfn) if dfn else '?'}")
-    return "   ".join(parts)
-
-
-def status_text(game, p):
-    opp = game.other(p)
-    lines = [
-        f"Козырь: {game.trump} | В колоде: {len(game.deck)}",
-        f"Соперник {opp.name}: {len(opp.hand)} карт",
-        f"Стол: {table_text(game)}",
-        "",
-        "Ваши карты: " + "  ".join(cs(c) for c in sort_hand(p.hand)),
-        "",
-    ]
+def caption(game, p):
     if game.actor is p:
         if game.phase == "defend":
-            lines.append(f"🛡 Побейте {cs(game.table[-1][0])} или возьмите.")
-        elif game.phase == "take":
-            lines.append(f"{game.defender.name} берёт. Можете подкинуть ещё или нажать «Готово».")
-        elif not game.table:
-            lines.append("🗡 Ваш ход — выберите карту.")
-        else:
-            lines.append("Подкиньте карту или нажмите «Бито».")
-    else:
-        lines.append(f"⏳ Ходит {game.actor.name}…")
-    return "\n".join(lines)
+            return f"🛡 Побейте {cs(game.table[-1][0])} или возьмите."
+        if game.phase == "take":
+            return f"{game.defender.name} берёт. Можете подкинуть ещё или нажать «Готово»."
+        if not game.table:
+            return "🗡 Ваш ход — выберите карту."
+        return "Подкиньте карту или нажмите «Бито»."
+    return f"⏳ Ходит {game.actor.name}…"
+
+
+def board_photo(game, p):
+    opp = game.other(p)
+    playable = set(game.options()) if game.actor is p else None
+    data = render_board(game.trump_card, len(game.deck), opp.name, len(opp.hand),
+                        game.table, sort_hand(p.hand), playable)
+    return BufferedInputFile(data, filename="board.jpg")
 
 
 def keyboard(game, p):
@@ -118,7 +108,8 @@ async def refresh(game):
     for p in game.players:
         if p.status_msg:
             await safe_delete(p.id, p.status_msg)
-        m = await bot.send_message(p.id, status_text(game, p), reply_markup=keyboard(game, p))
+        m = await bot.send_photo(p.id, board_photo(game, p), caption=caption(game, p),
+                                 reply_markup=keyboard(game, p))
         p.status_msg = m.message_id
 
 
@@ -131,10 +122,37 @@ async def cleanup(game):
     locks.pop(game.id, None)
 
 
+def winrate(s):
+    return round(s["wins"] / s["games"] * 100) if s["games"] else 0
+
+
+def stats_text(s):
+    return (f"📊 {s['name']}\n"
+            f"Игр: {s['games']}\n"
+            f"Побед: {s['wins']} · Поражений: {s['losses']} · Ничьих: {s['draws']}\n"
+            f"Винрейт: {winrate(s)}%")
+
+
 async def finish(game):
     await cleanup(game)
+    extra = {}
+    if db.enabled():
+        try:
+            if game.draw:
+                results = [(p.id, p.name, "draw") for p in game.players]
+            else:
+                results = [(p.id, p.name, "win" if p is game.winner else "loss")
+                           for p in game.players]
+            await db.record_game(results)
+            for p in game.players:
+                s = await db.get_stats(p.id)
+                if s:
+                    extra[p.id] = f"\n\n📊 Ваша статистика: {s['games']} игр, " \
+                                  f"{s['wins']} побед ({winrate(s)}%). Подробнее: /stats"
+        except Exception:
+            logging.exception("Не удалось сохранить статистику")
     for p in game.players:
-        await bot.send_message(p.id, "Игра окончена. Сыграем ещё? /new")
+        await bot.send_message(p.id, "Игра окончена. Сыграем ещё? /new" + extra.get(p.id, ""))
 
 
 # ---------- команды ----------
@@ -201,7 +219,7 @@ async def join_game(message: Message, code: str):
     first = game.attacker
     for p in game.players:
         await bot.send_photo(
-            p.id, photo(game.trump_card),
+            p.id, photo(game.trump_card, 230),
             caption=(f"Игра началась! Подкидной, {game.size} карт.\n"
                      f"Козырь: {cs(game.trump_card)}\nПервым ходит: {first.name}"),
         )
@@ -228,6 +246,35 @@ async def cmd_stop(message: Message):
         text = "Игра отменена." if p.id == message.from_user.id else \
             f"{nick(message.from_user)} вышел из игры."
         await bot.send_message(p.id, text + " Новая игра: /new")
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if not db.enabled():
+        await message.answer("Статистика пока не подключена.")
+        return
+    s = await db.get_stats(message.from_user.id)
+    if not s:
+        await message.answer("У вас пока нет сыгранных партий. Начните: /new")
+        return
+    await message.answer(stats_text(s))
+
+
+@dp.message(Command("top"))
+async def cmd_top(message: Message):
+    if not db.enabled():
+        await message.answer("Статистика пока не подключена.")
+        return
+    rows = await db.top(10)
+    if not rows:
+        await message.answer("Пока никто не сыграл ни одной партии.")
+        return
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 Лучшие игроки (по числу побед)\n"]
+    for i, r in enumerate(rows):
+        mark = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{mark} {r['name']} — {r['wins']} побед из {r['games']} ({winrate(r)}%)")
+    await message.answer("\n".join(lines))
 
 
 # ---------- ходы ----------
@@ -279,10 +326,13 @@ async def main():
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
     await web.TCPSite(runner, "0.0.0.0", port).start()
+    await db.init(os.environ.get("DATABASE_URL"))
     await bot.set_my_commands([
         BotCommand(command="new", description="Создать игру"),
         BotCommand(command="join", description="Войти по коду"),
         BotCommand(command="stop", description="Выйти из игры"),
+        BotCommand(command="stats", description="Моя статистика"),
+        BotCommand(command="top", description="Таблица лучших"),
     ])
     await dp.start_polling(bot)
 

@@ -1,4 +1,5 @@
 import random
+from collections import Counter
 
 RANK_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "В", "Д", "К", "Т"]
 SUITS = ["♠", "♥", "♦", "♣"]
@@ -21,6 +22,16 @@ def cs(c):
 
 def parse_card(s):
     return (s[:-1], s[-1])
+
+
+COLOR = {"♠": "b", "♣": "b", "♥": "r", "♦": "r"}
+
+
+def bad_hand(hand):
+    """Неудачная раздача: все карты одного цвета или 5+ карт одной масти."""
+    if len({COLOR[c[1]] for c in hand}) == 1:
+        return True
+    return max(Counter(c[1] for c in hand).values()) >= 5
 
 
 def sort_hand(hand):
@@ -50,6 +61,8 @@ class Game:
         self.phase = "wait"  # attack / defend / take
         self.limit = 6
         self.finished = False
+        self.winner = None   # Player-победитель (None — ничья)
+        self.draw = False
 
     # ---------- вспомогательное ----------
     @property
@@ -75,12 +88,17 @@ class Game:
 
     # ---------- старт ----------
     def start(self):
-        deck = make_deck(self.size)
-        random.shuffle(deck)
+        # Пересдаём, пока ни у кого нет «кривой» руки
+        while True:
+            deck = make_deck(self.size)
+            random.shuffle(deck)
+            hands = [[deck.pop() for _ in range(6)] for _ in self.players]
+            if not any(bad_hand(h) for h in hands):
+                break
+        for p, h in zip(self.players, hands):
+            p.hand = h
         self.trump_card = deck[0]  # лежит внизу колоды, берётся последней
         self.trump = deck[0][1]
-        for p in self.players:
-            p.hand = [deck.pop() for _ in range(6)]
         self.deck = deck
         best = None
         for i, p in enumerate(self.players):
@@ -205,10 +223,12 @@ class Game:
             empty = [p for p in self.players if not p.hand]
             if len(empty) == 2:
                 self.finished = True
+                self.draw = True
                 return [("text", "🤝 Ничья!", None)]
             if len(empty) == 1:
                 self.finished = True
                 w = empty[0]
+                self.winner = w
                 return [("text", f"🏆 {w.name} выиграл!\n🃏 Дурак: {self.other(w).name}", None)]
         self._begin_round()
         return []
