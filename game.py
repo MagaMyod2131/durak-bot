@@ -42,6 +42,7 @@ class Player:
     def __init__(self, uid, name):
         self.id = uid
         self.name = name
+        self.is_bot = uid < 0
         self.hand = []
         self.status_msg = None
 
@@ -65,6 +66,10 @@ class Game:
         self.draw = False
 
     # ---------- вспомогательное ----------
+    @property
+    def vs_bot(self):
+        return any(p.is_bot for p in self.players)
+
     @property
     def attacker(self):
         return self.players[self.att]

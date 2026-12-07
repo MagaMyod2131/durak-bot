@@ -15,6 +15,7 @@ from aiogram.types import (
 )
 from aiohttp import web
 
+import ai
 import db
 from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
@@ -30,7 +31,7 @@ locks = {}      # код игры -> asyncio.Lock
 
 HELP = (
     "Играем в дурака 🃏\n\n"
-    "/new — создать игру\n"
+    "/new — создать игру (с другом или с ботом)\n"
     "/join КОД — войти в игру по коду\n"
     "/stop — выйти из игры\n"
     "/stats — ваша статистика\n"
@@ -41,6 +42,10 @@ HELP = (
 
 def nick(user):
     return user.username or user.first_name or str(user.id)
+
+
+def humans(game):
+    return [p for p in game.players if not p.is_bot]
 
 
 def photo(card, w=170):
@@ -57,7 +62,7 @@ async def safe_delete(chat_id, msg_id):
 # ---------- отправка событий и статуса ----------
 async def send_events(game, events):
     for kind, text, card in events:
-        for p in game.players:
+        for p in humans(game):
             if card:
                 await bot.send_photo(p.id, photo(card), caption=text)
             else:
@@ -105,7 +110,7 @@ def keyboard(game, p):
 
 
 async def refresh(game):
-    for p in game.players:
+    for p in humans(game):
         if p.status_msg:
             await safe_delete(p.id, p.status_msg)
         m = await bot.send_photo(p.id, board_photo(game, p), caption=caption(game, p),
@@ -136,7 +141,9 @@ def stats_text(s):
 async def finish(game):
     await cleanup(game)
     extra = {}
-    if db.enabled():
+    if game.vs_bot:
+        extra = {p.id: "\n(Игры с ботом в статистику не идут.)" for p in humans(game)}
+    elif db.enabled():
         try:
             if game.draw:
                 results = [(p.id, p.name, "draw") for p in game.players]
@@ -151,7 +158,7 @@ async def finish(game):
                                   f"{s['wins']} побед ({winrate(s)}%). Подробнее: /stats"
         except Exception:
             logging.exception("Не удалось сохранить статистику")
-    for p in game.players:
+    for p in humans(game):
         await bot.send_message(p.id, "Игра окончена. Сыграем ещё? /new" + extra.get(p.id, ""))
 
 
@@ -175,18 +182,31 @@ async def cmd_new(message: Message):
         await message.answer("Вы уже в игре. Чтобы выйти, отправьте /stop")
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=f"{n} карт", callback_data=f"new|{n}") for n in (24, 36, 52)
+        InlineKeyboardButton(text="👥 С другом", callback_data="mode|friend"),
+        InlineKeyboardButton(text="🤖 С ботом", callback_data="mode|bot"),
     ]])
-    await message.answer("Подкидной дурак. Сколько карт в колоде?", reply_markup=kb)
+    await message.answer("Подкидной дурак. С кем играем?", reply_markup=kb)
 
 
-@dp.callback_query(F.data.startswith("new|"))
-async def cb_new(cb: CallbackQuery):
+@dp.callback_query(F.data.startswith("mode|"))
+async def cb_mode(cb: CallbackQuery):
+    mode = cb.data.split("|")[1]
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=f"{n} карт", callback_data=f"size|{mode}|{n}")
+        for n in (24, 36, 52)
+    ]])
+    await cb.message.edit_text("Сколько карт в колоде?", reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("size|"))
+async def cb_size(cb: CallbackQuery):
     uid = cb.from_user.id
     if uid in user_game:
         await cb.answer("Вы уже в игре", show_alert=True)
         return
-    size = int(cb.data.split("|")[1])
+    _, mode, n = cb.data.split("|")
+    size = int(n)
     code = str(random.randint(1000, 9999))
     while code in games:
         code = str(random.randint(1000, 9999))
@@ -194,6 +214,12 @@ async def cb_new(cb: CallbackQuery):
     game.players.append(Player(uid, nick(cb.from_user)))
     games[code] = game
     user_game[uid] = code
+    await cb.answer()
+    if mode == "bot":
+        game.players.append(Player(ai.BOT_ID, "🤖 Бот"))
+        await cb.message.edit_text(f"Играем с ботом: подкидной, {size} карт.")
+        await begin(game)
+        return
     me = await bot.get_me()
     await cb.message.edit_text(
         f"Игра создана: подкидной, {size} карт.\n\n"
@@ -201,7 +227,53 @@ async def cb_new(cb: CallbackQuery):
         f"Или пусть он напишет боту: /join {code}\n\n"
         "Отменить: /stop"
     )
-    await cb.answer()
+
+
+async def begin(game):
+    """Раздача, стартовые сообщения и (если ходит бот) его первый ход."""
+    game.start()
+    first = game.attacker
+    for p in humans(game):
+        await bot.send_photo(
+            p.id, photo(game.trump_card, 230),
+            caption=(f"Игра началась! Подкидной, {game.size} карт.\n"
+                     f"Козырь: {cs(game.trump_card)}\nПервым ходит: {first.name}"),
+        )
+    await refresh(game)
+    async with locks.setdefault(game.id, asyncio.Lock()):
+        await run_bot(game)
+
+
+async def run_bot(game):
+    """Пока ходит бот — делает ходы (с небольшой паузой, чтобы было похоже на человека)."""
+    moved = False
+    while not game.finished and games.get(game.id) is game and game.actor.is_bot:
+        await asyncio.sleep(random.uniform(1.0, 2.0))
+        if games.get(game.id) is not game:
+            return
+        me = game.actor
+        act = ai.choose(game)
+        if act[0] == "play":
+            err, ev = game.play(me.id, act[1])
+        elif act[0] == "take":
+            err, ev = game.take(me.id)
+        else:
+            err, ev = game.done(me.id)
+        if err:
+            logging.error("Ошибка хода бота: %s %s", err, act)
+            err, ev = game.take(me.id)
+            if err:
+                err, ev = game.done(me.id)
+            if err:
+                break
+        moved = True
+        await send_events(game, ev)
+    if games.get(game.id) is not game:
+        return
+    if game.finished:
+        await finish(game)
+    elif moved:
+        await refresh(game)
 
 
 async def join_game(message: Message, code: str):
@@ -215,15 +287,7 @@ async def join_game(message: Message, code: str):
         return
     game.players.append(Player(uid, nick(message.from_user)))
     user_game[uid] = code
-    game.start()
-    first = game.attacker
-    for p in game.players:
-        await bot.send_photo(
-            p.id, photo(game.trump_card, 230),
-            caption=(f"Игра началась! Подкидной, {game.size} карт.\n"
-                     f"Козырь: {cs(game.trump_card)}\nПервым ходит: {first.name}"),
-        )
-    await refresh(game)
+    await begin(game)
 
 
 @dp.message(Command("join"))
@@ -241,11 +305,50 @@ async def cmd_stop(message: Message):
     if not game:
         await message.answer("Вы сейчас не в игре.")
         return
-    await cleanup(game)
-    for p in game.players:
-        text = "Игра отменена." if p.id == message.from_user.id else \
-            f"{nick(message.from_user)} вышел из игры."
-        await bot.send_message(p.id, text + " Новая игра: /new")
+    if len(game.players) < 2 or game.vs_bot:
+        # игра ещё не началась или идёт против бота — просто выходим, без статистики
+        await cleanup(game)
+        await message.answer("Игра отменена. Новая игра: /new")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🏳 Да, сдаюсь", callback_data=f"stop|{code}|yes"),
+        InlineKeyboardButton(text="Продолжить игру", callback_data=f"stop|{code}|no"),
+    ]])
+    await message.answer(
+        "Выйти из партии? Вам засчитается поражение, сопернику — победа.", reply_markup=kb
+    )
+
+
+@dp.callback_query(F.data.startswith("stop|"))
+async def cb_stop(cb: CallbackQuery):
+    _, code, answer = cb.data.split("|")
+    game = games.get(code)
+    if not game or game.player(cb.from_user.id) is None:
+        await cb.answer("Эта игра уже закончилась", show_alert=True)
+        await safe_delete(cb.message.chat.id, cb.message.message_id)
+        return
+    if answer == "no":
+        await cb.answer("Продолжаем!")
+        await safe_delete(cb.message.chat.id, cb.message.message_id)
+        return
+    async with locks.setdefault(code, asyncio.Lock()):
+        if games.get(code) is not game:
+            await cb.answer("Эта игра уже закончилась", show_alert=True)
+            return
+        me = game.player(cb.from_user.id)
+        opp = game.other(me)
+        await cleanup(game)
+        if db.enabled():
+            try:
+                await db.record_game([(me.id, me.name, "loss"), (opp.id, opp.name, "win")])
+            except Exception:
+                logging.exception("Не удалось сохранить статистику")
+        await cb.answer()
+        await safe_delete(cb.message.chat.id, cb.message.message_id)
+        await bot.send_message(me.id, "Вы сдались — засчитано поражение. Новая игра: /new")
+        await bot.send_message(
+            opp.id, f"{me.name} вышел из игры. Вам засчитана победа 🏆 Новая игра: /new"
+        )
 
 
 @dp.message(Command("stats"))
@@ -296,6 +399,7 @@ async def handle_action(cb: CallbackQuery, action):
             await finish(game)
         else:
             await refresh(game)
+            await run_bot(game)
 
 
 @dp.callback_query(F.data.startswith("c|"))
