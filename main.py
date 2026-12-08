@@ -361,11 +361,6 @@ async def cmd_menu(message: Message):
     await send_screen(message.from_user.id, HOME_TEXT, home_kb())
 
 
-@dp.message(Command("id"))
-async def cmd_id(message: Message):
-    await message.answer(f"Ваш Telegram ID: {message.from_user.id}")
-
-
 @dp.message(Command("rules"))
 async def cmd_rules(message: Message):
     await send_screen(message.from_user.id, RULES, back_kb())
