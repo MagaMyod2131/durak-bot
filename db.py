@@ -18,6 +18,12 @@ CREATE TABLE IF NOT EXISTS players (
     draws       INT NOT NULL DEFAULT 0,
     last_played TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS users (
+    user_id    BIGINT PRIMARY KEY,
+    name       TEXT,
+    username   TEXT,
+    first_seen TIMESTAMPTZ NOT NULL DEFAULT now()
+);
 """
 
 
@@ -116,3 +122,31 @@ async def top(limit=10):
             )
 
     return [dict(r) for r in await _retry(run)]
+
+
+async def register_user(uid, name, username):
+    """Запоминает пользователя. Возвращает True, если он появился впервые."""
+    if not pool:
+        return False
+
+    async def run():
+        async with pool.acquire() as c:
+            row = await c.fetchrow(
+                "INSERT INTO users (user_id, name, username) VALUES ($1, $2, $3) "
+                "ON CONFLICT (user_id) DO NOTHING RETURNING user_id",
+                uid, name, username,
+            )
+            return row is not None
+
+    return await _retry(run)
+
+
+async def count_users():
+    if not pool:
+        return 0
+
+    async def run():
+        async with pool.acquire() as c:
+            return await c.fetchval("SELECT count(*) FROM users")
+
+    return await _retry(run)

@@ -47,6 +47,7 @@ class Player:
         self.is_bot = uid < 0
         self.hand = []
         self.status_msg = None
+        self.msgs = []        # id сообщений бота в этой партии (удаляются после неё)
 
 
 class Game:

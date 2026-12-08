@@ -17,6 +17,7 @@ from aiohttp import web
 
 import ai
 import db
+import notify
 from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
 
@@ -28,15 +29,35 @@ dp = Dispatcher()
 games = {}      # код игры -> Game
 user_game = {}  # id пользователя -> код игры
 locks = {}      # код игры -> asyncio.Lock
+final_msg = {}  # id пользователя -> последнее итоговое сообщение с кнопками
 
-HELP = (
-    "Играем в дурака 🃏\n\n"
-    "/new — создать игру (с другом или с ботом)\n"
-    "/join КОД — войти в игру по коду\n"
-    "/stop — выйти из игры\n"
-    "/stats — ваша статистика\n"
-    "/top — таблица лучших\n\n"
-    "Создайте игру и отправьте другу ссылку — он нажмёт на неё и сразу окажется в партии."
+_admin = os.environ.get("ADMIN_ID", "").strip()
+ADMIN_ID = int(_admin) if _admin.lstrip("-").isdigit() else None   # ваш Telegram ID
+bg_tasks = set()
+
+HOME_TEXT = (
+    "🃏 Подкидной дурак\n\n"
+    "Играйте с другом по ссылке или с ботом. Выберите действие:"
+)
+
+RULES = (
+    "📖 Правила (подкидной дурак, 2 игрока)\n\n"
+    "Колода: 24, 36 или 52 карты. От младшей к старшей: 2 … 10, В, Д, К, Т. "
+    "Каждому раздаётся по 6 карт, масть нижней карты колоды — козырная. "
+    "Первым ходит владелец младшего козыря (если козырей ни у кого нет — случайный игрок).\n\n"
+    "Ход. Атакующий кладёт карту. Защищающийся бьёт её старшей картой той же масти "
+    "или любым козырем; козырь можно побить только старшим козырем.\n\n"
+    "Подкидывание. После отбоя атакующий может положить ещё карту того же достоинства, "
+    "что уже лежит на столе (карты кладутся по одной). За круг — не больше 6 карт и "
+    "не больше, чем карт у защищающегося.\n\n"
+    "Беру. Если не можешь или не хочешь бить — нажми «Беру»: все карты со стола твои, "
+    "а соперник может подкинуть ещё (кнопка «Готово» завершает). Атакует тот же игрок.\n\n"
+    "Бито. Когда защищающийся отбил всё и атакующий нажал «Бито», карты уходят из игры, "
+    "оба добирают до 6 (сначала атакующий), роли меняются.\n\n"
+    "Конец. Когда колода закончилась, выигрывает тот, кто первым остался без карт; "
+    "оставшийся с картами — дурак. Если карт не осталось у обоих — ничья.\n\n"
+    "Раздача. Слишком неровные стартовые руки (перекос по цвету или 5+ карт одной масти) "
+    "пересдаются автоматически."
 )
 
 
@@ -52,9 +73,118 @@ def photo(card, w=170):
     return BufferedInputFile(card_image(card, w), filename="card.png")
 
 
+def spawn(coro):
+    """Запускает задачу в фоне, чтобы не задерживать ответ пользователю."""
+    task = asyncio.create_task(coro)
+    bg_tasks.add(task)
+    task.add_done_callback(bg_tasks.discard)
+
+
+async def notify_admin(text):
+    if ADMIN_ID:
+        try:
+            await bot.send_message(ADMIN_ID, text)
+        except Exception:
+            logging.exception("Не удалось отправить уведомление владельцу")
+    await notify.send_email("Новый пользователь в дурак-боте", text)
+
+
+async def track_new_user(user):
+    """Если пользователь заходит впервые — сообщаем владельцу (Telegram и/или почта)."""
+    if not db.enabled() or user.id == ADMIN_ID:
+        return
+    try:
+        if not await db.register_user(user.id, user.full_name, user.username):
+            return
+        total = await db.count_users()
+    except Exception:
+        logging.exception("Не удалось записать пользователя")
+        return
+    uname = f"@{user.username}" if user.username else "без username"
+    await notify_admin(
+        f"🆕 Новый пользователь: {user.full_name} ({uname}, id {user.id})\n"
+        f"Всего пользователей: {total}"
+    )
+
+
 async def safe_delete(chat_id, msg_id):
     try:
         await bot.delete_message(chat_id, msg_id)
+    except Exception:
+        pass
+
+
+async def delete_many(chat_id, ids):
+    """Удаляет пачкой (до 100 за запрос); если не вышло — по одному."""
+    ids = sorted(set(ids))
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            await bot.delete_messages(chat_id, chunk)
+        except Exception:
+            for mid in chunk:
+                await safe_delete(chat_id, mid)
+
+
+def _btn(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _stats_row():
+    return [_btn("📊 Статистика", "menu|stats"), _btn("🏆 Топ", "menu|top")]
+
+
+def home_kb():
+    rows = [[_btn("🎮 Играть", "menu|play")]]
+    if db.enabled():
+        rows.append(_stats_row())
+    rows.append([_btn("📖 Правила", "menu|rules")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def back_kb(target="home"):
+    return InlineKeyboardMarkup(inline_keyboard=[[_btn("« Назад", f"menu|{target}")]])
+
+
+def mode_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn("👥 С другом", "mode|friend"), _btn("🤖 С ботом", "mode|bot")],
+        [_btn("« Назад", "menu|home")],
+    ])
+
+
+def size_kb(mode):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [_btn(f"{n} карт", f"size|{mode}|{n}") for n in (24, 36, 52)],
+        [_btn("« Назад", "menu|play")],
+    ])
+
+
+def after_kb():
+    rows = [[_btn("🎮 Новая игра", "menu|play")]]
+    if db.enabled():
+        rows.append(_stats_row())
+    rows.append([_btn("☰ Меню", "menu|home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def send_screen(uid, text, kb):
+    """Экран с кнопками. Прошлый такой экран убираем, чтобы чат не разрастался."""
+    old = final_msg.pop(uid, None)
+    if old:
+        await safe_delete(uid, old)
+    m = await bot.send_message(uid, text, reply_markup=kb)
+    final_msg[uid] = m.message_id
+
+
+async def send_final(uid, text):
+    await send_screen(uid, text, after_kb())
+
+
+async def show(cb, text, kb):
+    """Меняет текст и кнопки того же сообщения (без новых сообщений в чате)."""
+    try:
+        await cb.message.edit_text(text, reply_markup=kb)
     except Exception:
         pass
 
@@ -64,9 +194,10 @@ async def send_events(game, events):
     for kind, text, card in events:
         for p in humans(game):
             if card:
-                await bot.send_photo(p.id, photo(card), caption=text)
+                m = await bot.send_photo(p.id, photo(card), caption=text)
             else:
-                await bot.send_message(p.id, text)
+                m = await bot.send_message(p.id, text)
+            p.msgs.append(m.message_id)
 
 
 def caption(game, p):
@@ -119,10 +250,16 @@ async def refresh(game):
 
 
 async def cleanup(game):
+    """Завершает партию и удаляет из чатов все её сообщения."""
     for p in game.players:
         user_game.pop(p.id, None)
+        ids = list(p.msgs)
         if p.status_msg:
-            await safe_delete(p.id, p.status_msg)
+            ids.append(p.status_msg)
+        p.msgs.clear()
+        p.status_msg = None
+        if not p.is_bot and ids:
+            await delete_many(p.id, ids)
     games.pop(game.id, None)
     locks.pop(game.id, None)
 
@@ -142,7 +279,7 @@ async def finish(game):
     await cleanup(game)
     extra = {}
     if game.vs_bot:
-        extra = {p.id: "\n(Игры с ботом в статистику не идут.)" for p in humans(game)}
+        extra = {p.id: "\n\n(Игры с ботом в статистику не идут.)" for p in humans(game)}
     elif db.enabled():
         try:
             if game.draw:
@@ -154,26 +291,84 @@ async def finish(game):
             for p in game.players:
                 s = await db.get_stats(p.id)
                 if s:
-                    extra[p.id] = f"\n\n📊 Ваша статистика: {s['games']} игр, " \
-                                  f"{s['wins']} побед ({winrate(s)}%). Подробнее: /stats"
+                    extra[p.id] = f"\n\n📊 Всего: {s['games']} игр, " \
+                                  f"{s['wins']} побед ({winrate(s)}%)"
         except Exception:
             logging.exception("Не удалось сохранить статистику")
     for p in humans(game):
-        await bot.send_message(p.id, "Игра окончена. Сыграем ещё? /new" + extra.get(p.id, ""))
+        if game.draw:
+            head = "🤝 Ничья!"
+        elif p is game.winner:
+            head = f"🏆 Вы выиграли! Дурак — {game.other(p).name}"
+        else:
+            head = f"🃏 Вы остались в дураках. Победил {game.winner.name}"
+        await send_final(p.id, head + extra.get(p.id, ""))
+
+
+def top_text(rows):
+    medals = ["🥇", "🥈", "🥉"]
+    lines = ["🏆 Лучшие игроки (по числу побед)\n"]
+    for i, r in enumerate(rows):
+        mark = medals[i] if i < 3 else f"{i + 1}."
+        lines.append(f"{mark} {r['name']} — {r['wins']} побед из {r['games']} ({winrate(r)}%)")
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data.startswith("menu|"))
+async def cb_menu(cb: CallbackQuery):
+    action = cb.data.split("|")[1]
+    uid = cb.from_user.id
+    if action in ("play", "new"):
+        if uid in user_game:
+            await cb.answer("Вы уже в игре", show_alert=True)
+            return
+        await show(cb, "Подкидной дурак. С кем играем?", mode_kb())
+    elif action == "home":
+        await show(cb, HOME_TEXT, home_kb())
+    elif action == "rules":
+        await show(cb, RULES, back_kb())
+    elif action == "stats":
+        s = await db.get_stats(uid) if db.enabled() else None
+        if not s:
+            await cb.answer("Пока нет сыгранных партий", show_alert=True)
+            return
+        await cb.answer(
+            f"📊 Игр: {s['games']} · Побед: {s['wins']} · Поражений: {s['losses']} · "
+            f"Ничьих: {s['draws']} · Винрейт: {winrate(s)}%", show_alert=True)
+        return
+    elif action == "top":
+        rows = await db.top(10) if db.enabled() else []
+        if not rows:
+            await cb.answer("Пока никто не сыграл ни одной партии", show_alert=True)
+            return
+        await show(cb, top_text(rows), back_kb())
+    await cb.answer()
 
 
 # ---------- команды ----------
 @dp.message(CommandStart())
 async def cmd_start(message: Message, command: CommandObject):
+    spawn(track_new_user(message.from_user))
     if command.args:
         await join_game(message, command.args.strip())
     else:
-        await message.answer("Привет! " + HELP)
+        await send_screen(message.from_user.id, "Привет! " + HOME_TEXT, home_kb())
 
 
+@dp.message(Command("menu"))
 @dp.message(Command("help"))
-async def cmd_help(message: Message):
-    await message.answer(HELP)
+async def cmd_menu(message: Message):
+    await send_screen(message.from_user.id, HOME_TEXT, home_kb())
+
+
+@dp.message(Command("id"))
+async def cmd_id(message: Message):
+    await message.answer(f"Ваш Telegram ID: {message.from_user.id}")
+
+
+@dp.message(Command("rules"))
+async def cmd_rules(message: Message):
+    await send_screen(message.from_user.id, RULES, back_kb())
 
 
 @dp.message(Command("new"))
@@ -181,21 +376,13 @@ async def cmd_new(message: Message):
     if message.from_user.id in user_game:
         await message.answer("Вы уже в игре. Чтобы выйти, отправьте /stop")
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text="👥 С другом", callback_data="mode|friend"),
-        InlineKeyboardButton(text="🤖 С ботом", callback_data="mode|bot"),
-    ]])
-    await message.answer("Подкидной дурак. С кем играем?", reply_markup=kb)
+    await send_screen(message.from_user.id, "Подкидной дурак. С кем играем?", mode_kb())
 
 
 @dp.callback_query(F.data.startswith("mode|"))
 async def cb_mode(cb: CallbackQuery):
     mode = cb.data.split("|")[1]
-    kb = InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(text=f"{n} карт", callback_data=f"size|{mode}|{n}")
-        for n in (24, 36, 52)
-    ]])
-    await cb.message.edit_text("Сколько карт в колоде?", reply_markup=kb)
+    await show(cb, "Сколько карт в колоде?", size_kb(mode))
     await cb.answer()
 
 
@@ -211,9 +398,14 @@ async def cb_size(cb: CallbackQuery):
     while code in games:
         code = str(random.randint(1000, 9999))
     game = Game(code, size)
-    game.players.append(Player(uid, nick(cb.from_user)))
+    host = Player(uid, nick(cb.from_user))
+    host.msgs.append(cb.message.message_id)   # это сообщение удалится вместе с партией
+    game.players.append(host)
     games[code] = game
     user_game[uid] = code
+    old = final_msg.pop(uid, None)
+    if old and old != cb.message.message_id:
+        await safe_delete(uid, old)
     await cb.answer()
     if mode == "bot":
         game.players.append(Player(ai.BOT_ID, "🤖 Бот"))
@@ -234,11 +426,12 @@ async def begin(game):
     game.start()
     first = game.attacker
     for p in humans(game):
-        await bot.send_photo(
+        m = await bot.send_photo(
             p.id, photo(game.trump_card, 230),
             caption=(f"Игра началась! Подкидной, {game.size} карт.\n"
                      f"Козырь: {cs(game.trump_card)}\nПервым ходит: {first.name}"),
         )
+        p.msgs.append(m.message_id)
     await refresh(game)
     async with locks.setdefault(game.id, asyncio.Lock()):
         await run_bot(game)
@@ -287,6 +480,9 @@ async def join_game(message: Message, code: str):
         return
     game.players.append(Player(uid, nick(message.from_user)))
     user_game[uid] = code
+    old = final_msg.pop(uid, None)
+    if old:
+        await safe_delete(uid, old)
     await begin(game)
 
 
@@ -308,7 +504,7 @@ async def cmd_stop(message: Message):
     if len(game.players) < 2 or game.vs_bot:
         # игра ещё не началась или идёт против бота — просто выходим, без статистики
         await cleanup(game)
-        await message.answer("Игра отменена. Новая игра: /new")
+        await send_final(message.from_user.id, "Игра отменена.")
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="🏳 Да, сдаюсь", callback_data=f"stop|{code}|yes"),
@@ -345,10 +541,8 @@ async def cb_stop(cb: CallbackQuery):
                 logging.exception("Не удалось сохранить статистику")
         await cb.answer()
         await safe_delete(cb.message.chat.id, cb.message.message_id)
-        await bot.send_message(me.id, "Вы сдались — засчитано поражение. Новая игра: /new")
-        await bot.send_message(
-            opp.id, f"{me.name} вышел из игры. Вам засчитана победа 🏆 Новая игра: /new"
-        )
+        await send_final(me.id, "Вы сдались — засчитано поражение.")
+        await send_final(opp.id, f"{me.name} вышел из игры. Вам засчитана победа 🏆")
 
 
 @dp.message(Command("stats"))
@@ -372,12 +566,7 @@ async def cmd_top(message: Message):
     if not rows:
         await message.answer("Пока никто не сыграл ни одной партии.")
         return
-    medals = ["🥇", "🥈", "🥉"]
-    lines = ["🏆 Лучшие игроки (по числу побед)\n"]
-    for i, r in enumerate(rows):
-        mark = medals[i] if i < 3 else f"{i + 1}."
-        lines.append(f"{mark} {r['name']} — {r['wins']} побед из {r['games']} ({winrate(r)}%)")
-    await message.answer("\n".join(lines))
+    await message.answer(top_text(rows))
 
 
 # ---------- ходы ----------
@@ -432,11 +621,13 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", port).start()
     await db.init(os.environ.get("DATABASE_URL"))
     await bot.set_my_commands([
+        BotCommand(command="menu", description="Главное меню"),
         BotCommand(command="new", description="Создать игру"),
         BotCommand(command="join", description="Войти по коду"),
         BotCommand(command="stop", description="Выйти из игры"),
         BotCommand(command="stats", description="Моя статистика"),
         BotCommand(command="top", description="Таблица лучших"),
+        BotCommand(command="rules", description="Правила игры"),
     ])
     await dp.start_polling(bot)
 
