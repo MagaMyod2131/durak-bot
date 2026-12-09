@@ -1,4 +1,5 @@
 import random
+import time
 from collections import Counter
 
 RANK_ORDER = ["2", "3", "4", "5", "6", "7", "8", "9", "10", "В", "Д", "К", "Т"]
@@ -67,6 +68,11 @@ class Game:
         self.finished = False
         self.winner = None   # Player-победитель (None — ничья)
         self.draw = False
+        self.created = time.monotonic()
+        self.last_move = time.monotonic()   # когда в последний раз кто-то ходил
+        self.warned = False                 # предупреждение о таймере уже отправлено
+        self.warn_msg = None                # (chat_id, message_id) сообщения с отсчётом
+        self.warn_left = None               # последнее показанное число секунд
 
     # ---------- вспомогательное ----------
     @property
@@ -95,6 +101,11 @@ class Game:
         return self.defender if self.phase == "defend" else self.attacker
 
     # ---------- старт ----------
+    def touch(self):
+        """Любое действие в партии сбрасывает таймер бездействия."""
+        self.last_move = time.monotonic()
+        self.warned = False
+
     def start(self):
         # Пересдаём, пока ни у кого нет «кривой» руки
         while True:
@@ -115,6 +126,7 @@ class Game:
                     best = (rank_val(c), i)
         self.att = best[1] if best else random.randrange(2)
         self._begin_round()
+        self.touch()
 
     def _begin_round(self):
         self.table = []
@@ -157,6 +169,7 @@ class Game:
         if card not in self.options():
             return "Этой картой нельзя", []
         p.hand.remove(card)
+        self.touch()
 
         if self.phase == "defend":
             self.table[-1][1] = card
@@ -184,6 +197,7 @@ class Game:
         if self.phase != "defend" or p is not self.defender:
             return "Сейчас нельзя", []
         self.phase = "take"
+        self.touch()
         ev = [("text", f"{p.name} берёт", None)]
         if not self.attack_options():
             ev += self._end_take()
@@ -197,8 +211,10 @@ class Game:
         if p is not self.attacker:
             return "Сейчас не ваш ход", []
         if self.phase == "take":
+            self.touch()
             return None, self._end_take()
         if self.phase == "attack" and self.table:
+            self.touch()
             return None, self._end_beaten()
         return "Сначала сходите", []
 

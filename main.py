@@ -1,7 +1,9 @@
 import asyncio
 import logging
+import math
 import os
 import random
+import time
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -34,6 +36,11 @@ final_msg = {}  # id пользователя -> последнее итогов
 _admin = os.environ.get("ADMIN_ID", "").strip()
 ADMIN_ID = int(_admin) if _admin.lstrip("-").isdigit() else None   # ваш Telegram ID
 bg_tasks = set()
+
+TURN_TIMEOUT = int(os.environ.get("TURN_TIMEOUT", "180"))   # сек. на ход, потом поражение
+WARN_BEFORE = 30                                            # за сколько секунд начать отсчёт
+COUNTDOWN_STEP = 2                                          # как часто менять число (сек.)
+LOBBY_TIMEOUT = 30 * 60                                     # сколько ждём друга, сек.
 
 HOME_TEXT = (
     "🃏 Подкидной дурак\n\n"
@@ -240,7 +247,16 @@ def keyboard(game, p):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+async def clear_warning(game):
+    """Убирает сообщение с отсчётом, если оно есть."""
+    if game.warn_msg:
+        chat_id, msg_id = game.warn_msg
+        game.warn_msg = None
+        await safe_delete(chat_id, msg_id)
+
+
 async def refresh(game):
+    await clear_warning(game)
     for p in humans(game):
         if p.status_msg:
             await safe_delete(p.id, p.status_msg)
@@ -602,6 +618,92 @@ async def cb_done(cb: CallbackQuery):
     await handle_action(cb, lambda g: g.done(cb.from_user.id))
 
 
+# ---------- таймер бездействия ----------
+async def time_out(game, loser):
+    """Игрок долго не ходил: засчитываем поражение и завершаем партию."""
+    opp = game.other(loser)
+    await cleanup(game)
+    minutes = TURN_TIMEOUT / 60
+    mins = f"{minutes:g}".replace(".", ",")
+    try:
+        if game.vs_bot:
+            await send_final(loser.id, "⏰ Игра завершена: вы слишком долго не ходили.")
+            return
+        if db.enabled():
+            try:
+                await db.record_game([(loser.id, loser.name, "loss"), (opp.id, opp.name, "win")])
+            except Exception:
+                logging.exception("Не удалось сохранить статистику")
+        await send_final(
+            loser.id,
+            f"⏰ Время вышло: вы не ходили {mins} мин. Засчитано поражение."
+        )
+        await send_final(
+            opp.id,
+            f"⏰ {loser.name} долго не отвечал. Вам засчитана победа 🏆"
+        )
+    except Exception:
+        logging.exception("Не удалось отправить итог после таймаута")
+
+
+async def check_timeout(game):
+    now = time.monotonic()
+    if len(game.players) < 2:                       # ждём друга в лобби
+        if now - game.created > LOBBY_TIMEOUT:
+            host = game.players[0]
+            await cleanup(game)
+            try:
+                await send_final(host.id, "Игра отменена: никто не присоединился за 30 минут.")
+            except Exception:
+                logging.exception("Не удалось отправить сообщение об отмене")
+        return
+    if game.finished or game.actor.is_bot:
+        return
+    if now - game.last_move < TURN_TIMEOUT - WARN_BEFORE:
+        return                                      # время ещё есть, ничего не делаем
+    async with locks.setdefault(game.id, asyncio.Lock()):
+        if games.get(game.id) is not game or game.finished:
+            return
+        actor = game.actor
+        if actor.is_bot:
+            return
+        idle = time.monotonic() - game.last_move
+        if idle >= TURN_TIMEOUT:
+            await time_out(game, actor)
+            return
+        left = min(WARN_BEFORE, max(1, math.ceil(TURN_TIMEOUT - idle)))
+        if game.warn_msg is None:
+            if game.warned:                         # отправка уже не удалась — не долбим Telegram
+                return
+            game.warned = True
+            try:
+                msg = await bot.send_message(actor.id, f"⏰ Ваш ход! ({left})")
+                game.warn_msg = (actor.id, msg.message_id)
+                game.warn_left = left
+                actor.msgs.append(msg.message_id)
+            except Exception:
+                logging.exception("Не удалось отправить предупреждение")
+        elif game.warn_left - left >= COUNTDOWN_STEP:
+            game.warn_left = left                   # даже при ошибке, чтобы не долбить Telegram
+            try:
+                await bot.edit_message_text(
+                    f"⏰ Ваш ход! ({left})",
+                    chat_id=game.warn_msg[0], message_id=game.warn_msg[1],
+                )
+            except Exception:
+                logging.debug("Не удалось обновить отсчёт", exc_info=True)
+
+
+async def watchdog():
+    while True:
+        await asyncio.sleep(1)
+        for game in list(games.values()):
+            try:
+                await check_timeout(game)
+            except Exception:
+                logging.exception("Ошибка проверки таймера")
+
+
 # ---------- запуск ----------
 async def health(request):
     return web.Response(text="ok")  # Render требует, чтобы сервис слушал порт
@@ -624,6 +726,7 @@ async def main():
         BotCommand(command="top", description="Таблица лучших"),
         BotCommand(command="rules", description="Правила игры"),
     ])
+    spawn(watchdog())
     await dp.start_polling(bot)
 
 
