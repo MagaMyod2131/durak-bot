@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 
 from aiogram import Bot, Dispatcher, F
@@ -40,6 +41,14 @@ bg_tasks = set()
 TURN_TIMEOUT = int(os.environ.get("TURN_TIMEOUT", "180"))   # сек. на ход, потом поражение
 WARN_BEFORE = 30                                            # за сколько секунд начать отсчёт
 COUNTDOWN_STEP = 2                                          # как часто менять число (сек.)
+
+FEEDBACK_MAX = 1500          # макс. длина отзыва (с фото — 800, из-за лимита подписи)
+FEEDBACK_MAX_PHOTO = 800
+FEEDBACK_COOLDOWN = 30       # сек. между отзывами одного человека
+awaiting_feedback = {}       # id пользователя -> (когда нажал, id сообщения-подсказки)
+last_feedback = {}           # id пользователя -> когда отправил последний отзыв
+FEEDBACK_PROMPT = ("Напишите отзыв, идею или что сломалось — я передам автору. "
+                   "Можно приложить один скриншот с подписью.")
 LOBBY_TIMEOUT = 30 * 60                                     # сколько ждём друга, сек.
 
 HOME_TEXT = (
@@ -145,12 +154,19 @@ def home_kb():
     rows = [[_btn("🎮 Играть", "menu|play")]]
     if db.enabled():
         rows.append(_stats_row())
-    rows.append([_btn("📖 Правила", "menu|rules")])
+    last = [_btn("📖 Правила", "menu|rules")]
+    if ADMIN_ID:
+        last.append(_btn("💬 Написать автору", "menu|feedback"))
+    rows.append(last)
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def back_kb(target="home"):
     return InlineKeyboardMarkup(inline_keyboard=[[_btn("« Назад", f"menu|{target}")]])
+
+
+def feedback_cancel_kb():
+    return InlineKeyboardMarkup(inline_keyboard=[[_btn("« Отмена", "fb|cancel")]])
 
 
 def mode_kb():
@@ -343,6 +359,12 @@ async def cb_menu(cb: CallbackQuery):
         await show(cb, HOME_TEXT, home_kb())
     elif action == "rules":
         await show(cb, RULES, back_kb())
+    elif action == "feedback":
+        if not ADMIN_ID:
+            await cb.answer("Сейчас недоступно", show_alert=True)
+            return
+        awaiting_feedback[uid] = (time.monotonic(), cb.message.message_id)
+        await show(cb, FEEDBACK_PROMPT, feedback_cancel_kb())
     elif action == "stats":
         s = await db.get_stats(uid) if db.enabled() else None
         if not s:
@@ -618,6 +640,100 @@ async def cb_done(cb: CallbackQuery):
     await handle_action(cb, lambda g: g.done(cb.from_user.id))
 
 
+# ---------- обратная связь ----------
+def is_awaiting(uid):
+    item = awaiting_feedback.get(uid)
+    if not item:
+        return False
+    if time.monotonic() - item[0] > 600:            # передумал — подсказка устарела
+        awaiting_feedback.pop(uid, None)
+        return False
+    return True
+
+
+async def deliver_feedback(message, text, photo_id=None, limit=FEEDBACK_MAX):
+    user = message.from_user
+    uid = user.id
+    if len(text) > limit:
+        await message.answer(f"Слишком длинно ({len(text)} симв.). Сократите до {limit}.")
+        return
+    wait = FEEDBACK_COOLDOWN - (time.monotonic() - last_feedback.get(uid, -1e9))
+    if wait > 0:
+        await message.answer(f"Подождите {math.ceil(wait)} сек. и отправьте снова.")
+        return
+    uname = f"@{user.username}" if user.username else "без username"
+    header = f"📩 Отзыв от {user.full_name} ({uname}, id {uid})"
+    try:
+        if photo_id:
+            await bot.send_photo(ADMIN_ID, photo_id, caption=f"{header}\n\n{text}")
+        else:
+            await bot.send_message(ADMIN_ID, f"{header}\n\n{text}")
+    except Exception:
+        logging.exception("Не удалось отправить отзыв владельцу")
+        await message.answer("Не получилось отправить. Попробуйте чуть позже.")
+        return
+    last_feedback[uid] = time.monotonic()
+    item = awaiting_feedback.pop(uid, None)
+    done = "Спасибо! Сообщение передано автору 👍"
+    if item and item[1]:
+        try:
+            await bot.edit_message_text(done, chat_id=uid, message_id=item[1], reply_markup=home_kb())
+            return
+        except Exception:
+            pass
+    await send_screen(uid, done, home_kb())
+
+
+async def relay_reply(message):
+    """Владелец отвечает (reply) на сообщение с отзывом — ответ уходит автору отзыва."""
+    src = message.reply_to_message
+    first_line = ((src.text or src.caption or "").split("\n") or [""])[0]
+    found = re.match(r"^📩 Отзыв от .*id (\d+)\)\s*$", first_line)
+    if not found:
+        await message.answer("Ответить можно только на сообщение с отзывом (оно начинается с 📩).")
+        return
+    try:
+        await bot.send_message(int(found.group(1)), "💬 Ответ от автора:\n\n" + message.text)
+        await message.answer("✅ Ответ отправлен")
+    except Exception:
+        logging.exception("Не удалось отправить ответ на отзыв")
+        await message.answer("Не получилось отправить (возможно, человек заблокировал бота).")
+
+
+@dp.message(Command("feedback"))
+async def cmd_feedback(message: Message):
+    if not ADMIN_ID:
+        await message.answer("Сейчас обратная связь недоступна.")
+        return
+    uid = message.from_user.id
+    await send_screen(uid, FEEDBACK_PROMPT, feedback_cancel_kb())
+    awaiting_feedback[uid] = (time.monotonic(), final_msg.get(uid))
+
+
+@dp.callback_query(F.data == "fb|cancel")
+async def cb_feedback_cancel(cb: CallbackQuery):
+    awaiting_feedback.pop(cb.from_user.id, None)
+    await show(cb, HOME_TEXT, home_kb())
+    await cb.answer()
+
+
+@dp.message(F.text & ~F.text.startswith("/"))
+async def on_text(message: Message):
+    uid = message.from_user.id
+    if ADMIN_ID and uid == ADMIN_ID and message.reply_to_message:
+        await relay_reply(message)
+    elif ADMIN_ID and is_awaiting(uid):
+        await deliver_feedback(message, message.text.strip())
+
+
+@dp.message(F.photo)
+async def on_photo(message: Message):
+    if ADMIN_ID and is_awaiting(message.from_user.id):
+        caption = (message.caption or "").strip() or "(без подписи)"
+        await deliver_feedback(message, caption, photo_id=message.photo[-1].file_id,
+                               limit=FEEDBACK_MAX_PHOTO)
+
+
 # ---------- таймер бездействия ----------
 async def time_out(game, loser):
     """Игрок долго не ходил: засчитываем поражение и завершаем партию."""
@@ -725,6 +841,7 @@ async def main():
         BotCommand(command="stats", description="Моя статистика"),
         BotCommand(command="top", description="Таблица лучших"),
         BotCommand(command="rules", description="Правила игры"),
+        BotCommand(command="feedback", description="Написать автору"),
     ])
     spawn(watchdog())
     await dp.start_polling(bot)
