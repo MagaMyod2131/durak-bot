@@ -24,6 +24,7 @@ import notify
 from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
 from i18n import card_label, detect_lang, t
+from ranks import level_label, level_of, level_short, level_tag, stats_image
 
 logging.basicConfig(level=logging.INFO)
 
@@ -231,6 +232,11 @@ def after_kb(uid, rematch=False):
     return _kb(rows)
 
 
+def stats_kb(uid):
+    lang = L(uid)
+    return _kb([[_btn(t(lang, "btn_top"), "menu|top"), _btn(t(lang, "btn_back"), "menu|home")]])
+
+
 def admin_kb():
     return _kb([[_btn("🔄 Обновить", "menu|admin"), _btn("« Назад", "menu|home")]])
 
@@ -249,11 +255,17 @@ async def send_final(uid, text, rematch=False):
 
 
 async def show(cb, text, kb):
-    """Меняет текст и кнопки того же сообщения (без новых сообщений в чате)."""
+    """Меняет текст и кнопки того же сообщения (без новых сообщений в чате).
+    Если сообщение — картинка (например, экран статистики), оно заменяется новым."""
     try:
         await cb.message.edit_text(text, reply_markup=kb)
-    except Exception:
-        pass
+    except Exception as e:
+        if "not modified" in str(e):
+            return
+        uid = cb.from_user.id
+        await safe_delete(cb.message.chat.id, cb.message.message_id)
+        final_msg.pop(uid, None)
+        await send_screen(uid, text, kb)
 
 
 # ---------- отправка событий и поля ----------
@@ -350,6 +362,39 @@ async def cleanup(game):
     locks.pop(game.id, None)
 
 
+# ---------- экран статистики ----------
+async def stats_screen(uid, base_msg_id=None):
+    """Короткая «анимация» подсчёта, затем карточка: значок уровня, ELO, шкала прогресса.
+    base_msg_id — сообщение, которое превращаем в «Подсчёт ELO…» (иначе создаём новое)."""
+    lang = L(uid)
+    s = await db.get_stats(uid)
+    if not s:
+        return False
+    base = base_msg_id
+    base_text = t(lang, "calc_elo")
+    try:
+        for i, dots in enumerate((".", "..", "...")):
+            if base is None:
+                base = (await bot.send_message(uid, base_text + dots)).message_id
+            else:
+                await bot.edit_message_text(base_text + dots, chat_id=uid, message_id=base)
+            await asyncio.sleep(0.5)
+    except Exception:
+        logging.debug("Не удалось показать анимацию подсчёта", exc_info=True)
+    level = level_of(s["elo"])
+    caption_text = t(lang, "stats_caption", name=s["name"], elo=s["elo"],
+                     lvl=level_label(level, lang), wr=winrate(s), cards=s["cards_played"])
+    old = final_msg.pop(uid, None)
+    msg = await bot.send_photo(
+        uid, BufferedInputFile(stats_image(lang, s["elo"]), filename="stats.png"),
+        caption=caption_text, reply_markup=stats_kb(uid),
+    )
+    final_msg[uid] = msg.message_id
+    for mid in {base, old} - {None, msg.message_id}:
+        await safe_delete(uid, mid)
+    return True
+
+
 # ---------- результат партии: ELO и статистика ----------
 async def settle(game, loser=None, reason="normal"):
     """Записывает результат в базу. Возвращает {id игрока: строка про ELO}."""
@@ -369,8 +414,16 @@ async def settle(game, loser=None, reason="normal"):
         )
         for p in game.players:
             s = await db.get_stats(p.id)
-            lines[p.id] = t(L(p.id), "elo_line", elo=res[p.id]["elo"],
-                            delta=fmt_delta(res[p.id]["delta"]), wr=winrate(s) if s else 0)
+            lang = L(p.id)
+            new_elo, delta = res[p.id]["elo"], res[p.id]["delta"]
+            lvl_old, lvl_new = level_of(new_elo - delta), level_of(new_elo)
+            line = t(lang, "elo_line", elo=new_elo, delta=fmt_delta(delta),
+                     lvl=level_label(lvl_new, lang), wr=winrate(s) if s else 0)
+            if lvl_new > lvl_old:
+                line += "\n" + t(lang, "level_up", lvl=level_short(lvl_new, lang))
+            elif lvl_new < lvl_old:
+                line += "\n" + t(lang, "level_down", lvl=level_short(lvl_new, lang))
+            lines[p.id] = line
     except Exception:
         logging.exception("Не удалось сохранить статистику")
     return lines
@@ -405,7 +458,8 @@ def top_text(rows, lang):
     out = [t(lang, "top_title")]
     for i, r in enumerate(rows):
         mark = medals[i] if i < 3 else f"{i + 1}."
-        out.append(t(lang, "top_line", mark=mark, name=r["name"], elo=r["elo"], wr=winrate(r)))
+        out.append(t(lang, "top_line", mark=mark, name=r["name"], elo=r["elo"],
+                     lvl=level_tag(level_of(r["elo"]), lang), wr=winrate(r)))
     return "\n".join(out)
 
 
@@ -459,8 +513,8 @@ async def cb_menu(cb: CallbackQuery):
         if not s:
             await cb.answer(t(lang, "no_games"), show_alert=True)
             return
-        await cb.answer(t(lang, "stats_popup", elo=s["elo"], wr=winrate(s), cards=s["cards_played"]),
-                        show_alert=True)
+        await cb.answer()
+        await stats_screen(uid, cb.message.message_id)
         return
     elif action == "top":
         rows = await db.top(10) if db.enabled() else []
@@ -710,16 +764,13 @@ async def cb_stop(cb: CallbackQuery):
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: Message):
-    lang = L(message.from_user.id)
+    uid = message.from_user.id
+    lang = L(uid)
     if not db.enabled():
         await message.answer(t(lang, "stats_off"))
         return
-    s = await db.get_stats(message.from_user.id)
-    if not s:
+    if not await stats_screen(uid):
         await message.answer(t(lang, "no_games_cmd"))
-        return
-    await message.answer(t(lang, "stats_card", name=s["name"], elo=s["elo"],
-                           wr=winrate(s), cards=s["cards_played"]))
 
 
 @dp.message(Command("top"))

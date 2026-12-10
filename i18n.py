@@ -107,14 +107,22 @@ TEXTS = {
         "fin_win": "🏆 Вы выиграли! Дурак — {opp}",
         "fin_lose": "🃏 Вы остались в дураках. Победил {opp}",
         "fin_bot_note": "(Игры с ботом в рейтинг не идут.)",
-        "elo_line": "⭐ ELO: {elo} ({delta}) · Винрейт: {wr}%",
-        "stats_popup": "📊 ELO: {elo} · Винрейт: {wr}% · Карт выброшено: {cards}",
-        "stats_card": "📊 {name}\n⭐ ELO: {elo}\nВинрейт: {wr}%\n🃏 Карт выброшено: {cards}",
+        "elo_line": "⭐ ELO: {elo} ({delta}) · {lvl} · Винрейт: {wr}%",
+        "level": "Уровень {n}",
+        "level_short": "ур. {n}",
+        "legend": "Легенда",
+        "level_up": "🔼 Новый уровень: {lvl}!",
+        "level_down": "🔽 Уровень понижен: {lvl}",
+        "next_level": "До уровня {n}: {pts} ELO",
+        "to_legend": "До «Легенды»: {pts} ELO",
+        "max_level": "Максимальный уровень",
+        "calc_elo": "⏳ Подсчёт ELO",
+        "stats_caption": "📊 {name}\n⭐ ELO: {elo} · {lvl}\nВинрейт: {wr}%\n🃏 Карт выброшено: {cards}",
         "no_games": "Пока нет сыгранных партий",
         "no_games_cmd": "У вас пока нет сыгранных партий. Начните: /new",
         "stats_off": "Статистика пока не подключена.",
         "top_title": "🏆 Лучшие игроки (по ELO)\n",
-        "top_line": "{mark} {name} — {elo} ELO ({wr}%)",
+        "top_line": "{mark} {name} — {elo} ELO · {lvl} ({wr}%)",
         "top_empty": "Пока никто не сыграл ни одной партии",
         "top_empty_cmd": "Пока никто не сыграл ни одной партии.",
         # --- таймер ---
@@ -168,6 +176,8 @@ TEXTS = {
             "Конец. Когда колода закончилась, выигрывает тот, кто первым остался без карт; "
             "оставшийся с картами — дурак. Если карт не осталось у обоих — ничья.\n\n"
             "Рейтинг. За победу +33 ELO, за поражение −33, за ничью 0. "
+            "Уровни: 0–100 ELO — уровень 1, 101–200 — уровень 2 и так далее до 1000 "
+            "(уровень 10); выше 1000 — «Легенда». "
             "Игры с ботом в рейтинг не идут. Если не ходить 3 минуты, засчитывается поражение.\n\n"
             "Раздача. Слишком неровные стартовые руки (перекос по цвету или 5+ карт одной масти) "
             "пересдаются автоматически."
@@ -245,14 +255,22 @@ TEXTS = {
         "fin_win": "🏆 You won! Durak — {opp}",
         "fin_lose": "🃏 You are the durak. {opp} wins",
         "fin_bot_note": "(Games against the bot don't affect your rating.)",
-        "elo_line": "⭐ ELO: {elo} ({delta}) · Win rate: {wr}%",
-        "stats_popup": "📊 ELO: {elo} · Win rate: {wr}% · Cards played: {cards}",
-        "stats_card": "📊 {name}\n⭐ ELO: {elo}\nWin rate: {wr}%\n🃏 Cards played: {cards}",
+        "elo_line": "⭐ ELO: {elo} ({delta}) · {lvl} · Win rate: {wr}%",
+        "level": "Level {n}",
+        "level_short": "lvl {n}",
+        "legend": "Legend",
+        "level_up": "🔼 New level: {lvl}!",
+        "level_down": "🔽 Level down: {lvl}",
+        "next_level": "To level {n}: {pts} ELO",
+        "to_legend": "To Legend: {pts} ELO",
+        "max_level": "Maximum level",
+        "calc_elo": "⏳ Calculating ELO",
+        "stats_caption": "📊 {name}\n⭐ ELO: {elo} · {lvl}\nWin rate: {wr}%\n🃏 Cards played: {cards}",
         "no_games": "No games played yet",
         "no_games_cmd": "You haven't played any games yet. Start: /new",
         "stats_off": "Stats are not connected yet.",
         "top_title": "🏆 Top players (by ELO)\n",
-        "top_line": "{mark} {name} — {elo} ELO ({wr}%)",
+        "top_line": "{mark} {name} — {elo} ELO · {lvl} ({wr}%)",
         "top_empty": "Nobody has played a game yet",
         "top_empty_cmd": "Nobody has played a game yet.",
         "warn": "⏰ Your turn! ({n})",
@@ -301,6 +319,8 @@ TEXTS = {
             "End. When the deck is empty, the first player to run out of cards wins; the one left "
             "with cards is the durak. If both run out at once — it's a draw.\n\n"
             "Rating. A win is +33 ELO, a loss is −33, a draw is 0. "
+            "Levels: 0–100 ELO is level 1, 101–200 is level 2, and so on up to 1000 "
+            "(level 10); above 1000 you are a Legend. "
             "Games against the bot don't count. If you don't move for 3 minutes, you lose.\n\n"
             "Dealing. Very uneven starting hands (colour imbalance or 5+ cards of one suit) are "
             "re-dealt automatically."
