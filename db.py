@@ -8,6 +8,9 @@ import asyncpg
 
 pool = None
 
+ELO_START = 0           # рейтинг начинается с нуля и ниже нуля не опускается
+ELO_STEP = 33          # как на Faceit: фиксированные ±33 за победу/поражение
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS players (
     user_id     BIGINT PRIMARY KEY,
@@ -17,6 +20,23 @@ CREATE TABLE IF NOT EXISTS players (
     losses      INT NOT NULL DEFAULT 0,
     draws       INT NOT NULL DEFAULT 0,
     last_played TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE players ADD COLUMN IF NOT EXISTS elo INT;
+ALTER TABLE players ADD COLUMN IF NOT EXISTS cards_played INT NOT NULL DEFAULT 0;
+CREATE TABLE IF NOT EXISTS meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT
+);
+CREATE TABLE IF NOT EXISTS user_lang (
+    user_id BIGINT PRIMARY KEY,
+    lang    TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS finished_games (
+    id          BIGSERIAL PRIMARY KEY,
+    finished_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    size        INT,
+    vs_bot      BOOLEAN NOT NULL,
+    reason      TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS users (
     user_id    BIGINT PRIMARY KEY,
@@ -49,10 +69,24 @@ async def init(url):
         )
         async with pool.acquire() as c:
             await c.execute(SCHEMA)
+            await migrate_elo(c)
         logging.info("База данных подключена")
     except Exception:
         logging.exception("Не удалось подключиться к базе: статистика отключена")
         pool = None
+
+
+async def migrate_elo(c):
+    """Однократный пересчёт рейтинга по итогам прошлых партий: старт с 0
+    (по формуле «побед − поражений», умноженной на шаг; ниже нуля не бывает)."""
+    async with c.transaction():
+        claimed = await c.fetchval(
+            "INSERT INTO meta (key, value) VALUES ('elo_start_0', '1') "
+            "ON CONFLICT (key) DO NOTHING RETURNING key"
+        )
+        if claimed:                                   # другая копия бота уже могла это сделать
+            await c.execute("UPDATE players SET elo = GREATEST(0, $1 * (wins - losses))", ELO_STEP)
+            logging.info("Рейтинг пересчитан: старт с 0")
 
 
 def enabled():
@@ -69,31 +103,41 @@ async def _retry(fn):
 
 
 async def record_game(results):
-    """results: список (user_id, имя, 'win' | 'loss' | 'draw')."""
+    """results: список (user_id, имя, 'win' | 'loss' | 'draw', выброшено_карт).
+    Возвращает {user_id: {'elo': новый, 'delta': изменение}}."""
     if not pool:
-        return
+        return {}
 
     async def run():
+        out = {}
         async with pool.acquire() as c:
             async with c.transaction():
-                for uid, name, outcome in results:
-                    w, l, d = (outcome == "win"), (outcome == "loss"), (outcome == "draw")
+                for uid, name, outcome, cards in results:
+                    delta = ELO_STEP if outcome == "win" else -ELO_STEP if outcome == "loss" else 0
+                    row = await c.fetchrow("SELECT elo FROM players WHERE user_id = $1 FOR UPDATE", uid)
+                    old = row["elo"] if row and row["elo"] is not None else ELO_START
+                    new = max(0, old + delta)
                     await c.execute(
                         """
-                        INSERT INTO players (user_id, name, games, wins, losses, draws)
-                        VALUES ($1, $2, 1, $3, $4, $5)
+                        INSERT INTO players (user_id, name, games, wins, losses, draws, elo, cards_played)
+                        VALUES ($1, $2, 1, $3, $4, $5, $6, $7)
                         ON CONFLICT (user_id) DO UPDATE SET
                             name = EXCLUDED.name,
                             games = players.games + 1,
                             wins = players.wins + EXCLUDED.wins,
                             losses = players.losses + EXCLUDED.losses,
                             draws = players.draws + EXCLUDED.draws,
+                            elo = EXCLUDED.elo,
+                            cards_played = players.cards_played + EXCLUDED.cards_played,
                             last_played = now()
                         """,
-                        uid, name, int(w), int(l), int(d),
+                        uid, name, int(outcome == "win"), int(outcome == "loss"),
+                        int(outcome == "draw"), new, cards,
                     )
+                    out[uid] = {"elo": new, "delta": new - old}
+        return out
 
-    await _retry(run)
+    return await _retry(run)
 
 
 async def get_stats(uid):
@@ -103,7 +147,8 @@ async def get_stats(uid):
     async def run():
         async with pool.acquire() as c:
             return await c.fetchrow(
-                "SELECT name, games, wins, losses, draws FROM players WHERE user_id = $1", uid
+                "SELECT name, games, wins, losses, draws, COALESCE(elo, 0) AS elo, cards_played "
+                "FROM players WHERE user_id = $1", uid
             )
 
     row = await _retry(run)
@@ -117,11 +162,84 @@ async def top(limit=10):
     async def run():
         async with pool.acquire() as c:
             return await c.fetch(
-                "SELECT name, games, wins, losses, draws FROM players "
-                "ORDER BY wins DESC, games ASC LIMIT $1", limit
+                "SELECT name, games, wins, COALESCE(elo, 0) AS elo FROM players "
+                "WHERE games > 0 ORDER BY COALESCE(elo, 0) DESC, wins DESC LIMIT $1", limit
             )
 
     return [dict(r) for r in await _retry(run)]
+
+
+async def get_lang(uid):
+    if not pool:
+        return None
+
+    async def run():
+        async with pool.acquire() as c:
+            return await c.fetchval("SELECT lang FROM user_lang WHERE user_id = $1", uid)
+
+    return await _retry(run)
+
+
+async def set_lang(uid, lang):
+    if not pool:
+        return
+
+    async def run():
+        async with pool.acquire() as c:
+            await c.execute(
+                "INSERT INTO user_lang (user_id, lang) VALUES ($1, $2) "
+                "ON CONFLICT (user_id) DO UPDATE SET lang = EXCLUDED.lang", uid, lang
+            )
+
+    await _retry(run)
+
+
+async def log_game(size, vs_bot, reason):
+    """Журнал всех завершённых партий (для вашей админ-статистики)."""
+    if not pool:
+        return
+
+    async def run():
+        async with pool.acquire() as c:
+            await c.execute(
+                "INSERT INTO finished_games (size, vs_bot, reason) VALUES ($1, $2, $3)",
+                size, vs_bot, reason,
+            )
+
+    await _retry(run)
+
+
+async def admin_stats():
+    if not pool:
+        return None
+
+    async def run():
+        async with pool.acquire() as c:
+            r = {}
+            r["users_total"] = await c.fetchval("SELECT count(*) FROM users")
+            r["users_day"] = await c.fetchval(
+                "SELECT count(*) FROM users WHERE first_seen > now() - interval '1 day'")
+            r["users_week"] = await c.fetchval(
+                "SELECT count(*) FROM users WHERE first_seen > now() - interval '7 days'")
+            r["players_total"] = await c.fetchval("SELECT count(*) FROM players")
+            r["active_week"] = await c.fetchval(
+                "SELECT count(*) FROM players WHERE last_played > now() - interval '7 days'")
+            g = await c.fetchrow(
+                "SELECT count(*) AS total, "
+                "count(*) FILTER (WHERE finished_at > now() - interval '1 day') AS day, "
+                "count(*) FILTER (WHERE finished_at > now() - interval '7 days') AS week, "
+                "count(*) FILTER (WHERE vs_bot) AS bot, "
+                "count(*) FILTER (WHERE NOT vs_bot) AS pvp, "
+                "count(*) FILTER (WHERE reason <> 'normal') AS early "
+                "FROM finished_games")
+            r.update(dict(g))
+            rows = await c.fetch(
+                "SELECT name, games, wins, COALESCE(elo, 0) AS elo FROM players "
+                "WHERE games > 0 ORDER BY COALESCE(elo, 0) DESC LIMIT 5")
+            r["top"] = [dict(x) for x in rows]
+            return r
+
+    return await _retry(run)
 
 
 async def register_user(uid, name, username):

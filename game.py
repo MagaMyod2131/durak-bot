@@ -49,6 +49,7 @@ class Player:
         self.hand = []
         self.status_msg = None
         self.msgs = []        # id сообщений бота в этой партии (удаляются после неё)
+        self.cards_played = 0  # сколько карт выложил за партию
 
 
 class Game:
@@ -73,6 +74,7 @@ class Game:
         self.warned = False                 # предупреждение о таймере уже отправлено
         self.warn_msg = None                # (chat_id, message_id) сообщения с отсчётом
         self.warn_left = None               # последнее показанное число секунд
+        self.say_msg = {}                   # id игрока -> id сообщения с репликой соперника
 
     # ---------- вспомогательное ----------
     @property
@@ -162,18 +164,19 @@ class Game:
     # ---------- действия (возвращают (ошибка, события)) ----------
     def play(self, uid, card):
         if self.finished:
-            return "Игра окончена", []
+            return "finished", []
         p = self.player(uid)
         if p is None or p is not self.actor:
-            return "Сейчас не ваш ход", []
+            return "not_turn", []
         if card not in self.options():
-            return "Этой картой нельзя", []
+            return "bad_card", []
         p.hand.remove(card)
+        p.cards_played += 1
         self.touch()
 
         if self.phase == "defend":
             self.table[-1][1] = card
-            ev = [("card", f"{p.name} бьёт: {cs(card)}", card)]
+            ev = [("defend", {"name": p.name}, card)]
             self.phase = "attack"
             if not self.attack_options() or not self.defender.hand:
                 ev += self._end_beaten()
@@ -181,8 +184,7 @@ class Game:
 
         first = not self.table
         self.table.append([card, None])
-        verb = "ходит" if first else "подкидывает"
-        ev = [("card", f"{p.name} {verb}: {cs(card)}", card)]
+        ev = [("attack" if first else "add", {"name": p.name}, card)]
         if self.phase == "take":
             if not self.attack_options():
                 ev += self._end_take()
@@ -192,13 +194,13 @@ class Game:
 
     def take(self, uid):
         if self.finished:
-            return "Игра окончена", []
+            return "finished", []
         p = self.player(uid)
         if self.phase != "defend" or p is not self.defender:
-            return "Сейчас нельзя", []
+            return "cant_now", []
         self.phase = "take"
         self.touch()
-        ev = [("text", f"{p.name} берёт", None)]
+        ev = [("take", {"name": p.name}, None)]
         if not self.attack_options():
             ev += self._end_take()
         return None, ev
@@ -206,17 +208,17 @@ class Game:
     def done(self, uid):
         """Кнопка «Бито» (после отбоя) или «Готово» (когда соперник берёт)."""
         if self.finished:
-            return "Игра окончена", []
+            return "finished", []
         p = self.player(uid)
         if p is not self.attacker:
-            return "Сейчас не ваш ход", []
+            return "not_turn", []
         if self.phase == "take":
             self.touch()
             return None, self._end_take()
         if self.phase == "attack" and self.table:
             self.touch()
             return None, self._end_beaten()
-        return "Сначала сходите", []
+        return "play_first", []
 
     # ---------- конец раунда ----------
     def _draw(self):
@@ -225,7 +227,7 @@ class Game:
                 p.hand.append(self.deck.pop())
 
     def _end_beaten(self):
-        ev = [("text", "Бито ✅", None)]
+        ev = [("bito", {}, None)]
         self.table = []
         self._draw()
         self.att = 1 - self.att
@@ -238,7 +240,7 @@ class Game:
                 if c:
                     d.hand.append(c)
         self.table = []
-        ev = [("text", f"{d.name} забрал карты", None)]
+        ev = [("taken", {"name": d.name}, None)]
         self._draw()
         return ev + self._next_round()
 
@@ -248,11 +250,11 @@ class Game:
             if len(empty) == 2:
                 self.finished = True
                 self.draw = True
-                return [("text", "🤝 Ничья!", None)]
+                return [("draw", {}, None)]
             if len(empty) == 1:
                 self.finished = True
                 w = empty[0]
                 self.winner = w
-                return [("text", f"🏆 {w.name} выиграл!\n🃏 Дурак: {self.other(w).name}", None)]
+                return [("win", {"name": w.name, "loser": self.other(w).name}, None)]
         self._begin_round()
         return []

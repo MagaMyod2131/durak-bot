@@ -3,6 +3,8 @@ import os
 
 from PIL import Image, ImageDraw, ImageFont
 
+from i18n import rank_label, t
+
 FONT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "DejaVuSans-Bold.ttf")
 W, H = 240, 340
 FELT = "#1f4d2e"
@@ -14,11 +16,13 @@ def _font(size):
     return ImageFont.truetype(FONT_PATH, size)
 
 
-def card_rgba(card):
+def card_rgba(card, lang="ru"):
     """Карта с прозрачными углами (RGBA), размер 240x340."""
-    if card in _rgba:
-        return _rgba[card]
+    key = (card, lang)
+    if key in _rgba:
+        return _rgba[key]
     rank, suit = card
+    rank = rank_label(rank, lang)
     color = "#c62828" if suit in "♥♦" else "#111111"
     img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -31,21 +35,21 @@ def card_rgba(card):
     cd.text((45, 88), suit, font=_font(44), fill=color, anchor="mm")
     img.alpha_composite(corner, (14, 12))
     img.alpha_composite(corner.rotate(180), (W - 104, H - 132))
-    _rgba[card] = img
+    _rgba[key] = img
     return img
 
 
-def small_card(card, w):
-    key = (card, w)
+def small_card(card, w, lang="ru"):
+    key = (card, w, lang)
     if key not in _scaled:
-        im = card_rgba(card)
+        im = card_rgba(card, lang)
         _scaled[key] = im.resize((w, round(im.height * w / im.width)), Image.LANCZOS)
     return _scaled[key]
 
 
-def card_image(card, w=170):
+def card_image(card, w=170, lang="ru"):
     """Одна карта на зелёном сукне (PNG, bytes) — для сообщений о ходах."""
-    im = small_card(card, w)
+    im = small_card(card, w, lang)
     pad = 10
     bg = Image.new("RGB", (im.width + 2 * pad, im.height + 2 * pad), FELT)
     bg.paste(im, (pad, pad), im)
@@ -68,7 +72,7 @@ GAP = 10
 BW = 1000           # ширина картинки
 
 
-def render_board(trump_card, deck_n, opp_name, opp_n, table, hand, playable=None):
+def render_board(trump_card, deck_n, opp_name, opp_n, table, hand, playable=None, lang="ru"):
     """Картинка игрового поля: козырь, стол и карты игрока.
     playable — карты, которыми можно сходить сейчас (остальные затемняются).
     """
@@ -82,36 +86,36 @@ def render_board(trump_card, deck_n, opp_name, opp_n, table, hand, playable=None
     d = ImageDraw.Draw(img)
 
     # шапка: козырь и счётчики
-    tc = small_card(trump_card, 100)
+    tc = small_card(trump_card, 100, lang)
     img.paste(tc, (GAP, GAP), tc)
     x = GAP + 100 + 24
-    d.text((x, 24), "Козырь", font=_font(32), fill="white")
-    d.text((x, 68), f"В колоде: {deck_n}", font=_font(28), fill="#d8ecdc")
+    d.text((x, 24), t(lang, "board_trump"), font=_font(32), fill="white")
+    d.text((x, 68), t(lang, "board_deck", n=deck_n), font=_font(28), fill="#d8ecdc")
     name = opp_name if len(opp_name) <= 16 else opp_name[:15] + "…"
-    d.text((x, 108), f"{name}: {opp_n} карт", font=_font(28), fill="#d8ecdc")
+    d.text((x, 108), t(lang, "board_opp", name=name, n=opp_n), font=_font(28), fill="#d8ecdc")
 
     # стол
     y0 = head
-    d.text((GAP, y0 + 6), "Стол", font=_font(26), fill="#a9d1b3")
+    d.text((GAP, y0 + 6), t(lang, "board_table"), font=_font(26), fill="#a9d1b3")
     y0 += label
     if table:
         for i, (atk, dfn) in enumerate(table):
             px = GAP + i * (CW + OFF_X + GAP)
-            a = small_card(atk, CW)
+            a = small_card(atk, CW, lang)
             img.paste(a, (px, y0), a)
             if dfn:
-                b = small_card(dfn, CW)
+                b = small_card(dfn, CW, lang)
                 img.paste(b, (px + OFF_X, y0 + OFF_Y), b)
     else:
-        d.text((GAP, y0 + 8), "пусто", font=_font(26), fill="#7fa88a")
+        d.text((GAP, y0 + 8), t(lang, "board_empty"), font=_font(26), fill="#7fa88a")
 
     # рука
     y1 = y0 + table_h + GAP
-    d.text((GAP, y1 + 6), "Ваши карты", font=_font(26), fill="#a9d1b3")
+    d.text((GAP, y1 + 6), t(lang, "board_hand"), font=_font(26), fill="#a9d1b3")
     y1 += label
     for i, c in enumerate(hand):
         r, col = divmod(i, cols)
-        im = small_card(c, CW)
+        im = small_card(c, CW, lang)
         if playable is not None and c not in playable:
             im = _dim(im)
         img.paste(im, (GAP + col * (CW + GAP), y1 + r * (CH + GAP)), im)
