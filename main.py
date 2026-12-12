@@ -5,6 +5,7 @@ import os
 import random
 import re
 import time
+from urllib.parse import quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -12,6 +13,7 @@ from aiogram.types import (
     BotCommand,
     BufferedInputFile,
     CallbackQuery,
+    CopyTextButton,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -21,6 +23,7 @@ from aiohttp import web
 import ai
 import db
 import notify
+from art import waiting_image
 from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
 from i18n import card_label, detect_lang, t
@@ -43,6 +46,8 @@ last_say = {}        # id пользователя -> когда отправи�
 _admin = os.environ.get("ADMIN_ID", "").strip()
 ADMIN_ID = int(_admin) if _admin.lstrip("-").isdigit() else None   # ваш Telegram ID
 bg_tasks = set()
+
+awaiting_code = {}                                          # id пользователя -> (когда нажал, id сообщения-подсказки)
 
 TURN_TIMEOUT = int(os.environ.get("TURN_TIMEOUT", "180"))   # сек. на ход, потом поражение
 WARN_BEFORE = 30                                            # за сколько секунд начать отсчёт
@@ -172,6 +177,14 @@ def _btn(text, data):
     return InlineKeyboardButton(text=text, callback_data=data)
 
 
+def _url(text, url):
+    return InlineKeyboardButton(text=text, url=url)
+
+
+def _copy(text, value):
+    return InlineKeyboardButton(text=text, copy_text=CopyTextButton(text=value))
+
+
 def _kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -212,11 +225,36 @@ def mode_kb(uid):
     ])
 
 
-def size_kb(uid, mode):
+def friend_kb(uid):
     lang = L(uid)
     return _kb([
-        [_btn(t(lang, "btn_size", n=n), f"size|{mode}|{n}") for n in (24, 36, 52)],
+        [_btn(t(lang, "btn_create"), "friend|create"), _btn(t(lang, "btn_join"), "friend|join")],
         [_btn(t(lang, "btn_back"), "menu|play")],
+    ])
+
+
+def size_kb(uid, mode):
+    lang = L(uid)
+    back = "mode|friend" if mode == "friend" else "menu|play"
+    return _kb([
+        [_btn(t(lang, "btn_size", n=n), f"size|{mode}|{n}") for n in (24, 36, 52)],
+        [_btn(t(lang, "btn_back"), back)],
+    ])
+
+
+def join_prompt_kb(uid):
+    return _kb([[_btn(t(L(uid), "btn_back"), "mode|friend")]])
+
+
+def lobby_kb(uid, code, link):
+    """Кнопки под сообщением «ждём соперника»."""
+    lang = L(uid)
+    share = (f"https://t.me/share/url?url={quote(link, safe='')}"
+             f"&text={quote(t(lang, 'invite_text', code=code), safe='')}")
+    return _kb([
+        [_url(t(lang, "btn_invite"), share)],
+        [_copy(t(lang, "btn_copy_link"), link), _copy(t(lang, "btn_copy_code"), code)],
+        [_btn(t(lang, "btn_cancel_game"), f"lobby|cancel|{code}")],
     ])
 
 
@@ -259,13 +297,15 @@ async def show(cb, text, kb):
     Если сообщение — картинка (например, экран статистики), оно заменяется новым."""
     try:
         await cb.message.edit_text(text, reply_markup=kb)
+        return cb.message.message_id
     except Exception as e:
         if "not modified" in str(e):
-            return
+            return cb.message.message_id
         uid = cb.from_user.id
         await safe_delete(cb.message.chat.id, cb.message.message_id)
         final_msg.pop(uid, None)
         await send_screen(uid, text, kb)
+        return final_msg.get(uid)
 
 
 # ---------- отправка событий и поля ----------
@@ -358,6 +398,9 @@ async def cleanup(game):
         p.status_msg = None
         if not p.is_bot and ids:
             await delete_many(p.id, ids)
+    if game.lobby_msg:
+        await safe_delete(*game.lobby_msg)
+        game.lobby_msg = None
     games.pop(game.id, None)
     locks.pop(game.id, None)
 
@@ -486,6 +529,7 @@ async def cb_menu(cb: CallbackQuery):
     action = cb.data.split("|")[1]
     uid = cb.from_user.id
     lang = L(uid)
+    awaiting_code.pop(uid, None)
     if action in ("play", "new"):
         if uid in user_game:
             await cb.answer(t(lang, "in_game"), show_alert=True)
@@ -506,8 +550,8 @@ async def cb_menu(cb: CallbackQuery):
         if not ADMIN_ID:
             await cb.answer(t(lang, "fb_unavailable_alert"), show_alert=True)
             return
-        awaiting_feedback[uid] = (time.monotonic(), cb.message.message_id)
-        await show(cb, t(lang, "fb_prompt"), feedback_cancel_kb(uid))
+        mid = await show(cb, t(lang, "fb_prompt"), feedback_cancel_kb(uid))
+        awaiting_feedback[uid] = (time.monotonic(), mid)
     elif action == "stats":
         s = await db.get_stats(uid) if db.enabled() else None
         if not s:
@@ -576,7 +620,29 @@ async def cmd_new(message: Message):
 async def cb_mode(cb: CallbackQuery):
     mode = cb.data.split("|")[1]
     uid = cb.from_user.id
-    await show(cb, t(L(uid), "size_text"), size_kb(uid, mode))
+    awaiting_code.pop(uid, None)
+    if mode == "friend":
+        await show(cb, t(L(uid), "friend_text"), friend_kb(uid))
+    else:
+        await show(cb, t(L(uid), "size_text"), size_kb(uid, mode))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("friend|"))
+async def cb_friend(cb: CallbackQuery):
+    action = cb.data.split("|")[1]
+    uid = cb.from_user.id
+    lang = L(uid)
+    if uid in user_game:
+        await cb.answer(t(lang, "in_game"), show_alert=True)
+        return
+    if action == "create":
+        awaiting_code.pop(uid, None)
+        await show(cb, t(lang, "size_text"), size_kb(uid, "friend"))
+    elif action == "join":
+        awaiting_feedback.pop(uid, None)
+        mid = await show(cb, t(lang, "join_prompt"), join_prompt_kb(uid))
+        awaiting_code[uid] = (time.monotonic(), mid)
     await cb.answer()
 
 
@@ -620,26 +686,48 @@ async def cb_size(cb: CallbackQuery):
         return
     code = new_code()
     game = Game(code, size)
-    host = Player(uid, nick(cb.from_user))
-    host.msgs.append(cb.message.message_id)   # это сообщение удалится вместе с партией
-    game.players.append(host)
+    game.players.append(Player(uid, nick(cb.from_user)))
     games[code] = game
     user_game[uid] = code
     old = final_msg.pop(uid, None)
     if old and old != cb.message.message_id:
         await safe_delete(uid, old)
+    await safe_delete(uid, cb.message.message_id)          # меню выбора колоды больше не нужно
     me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start={code}"
+    caption_text = t(lang, "lobby_caption", size=size, code=code)
     try:
-        await bot.edit_message_text(
-            t(lang, "game_created", size=size, link=f"https://t.me/{me.username}?start={code}", code=code),
-            chat_id=uid, message_id=cb.message.message_id,
+        msg = await bot.send_photo(
+            uid, BufferedInputFile(waiting_image(lang, size, code), filename="waiting.jpg"),
+            caption=caption_text, reply_markup=lobby_kb(uid, code, link),
         )
     except Exception:
-        logging.exception("Не удалось показать ссылку на игру")
+        logging.exception("Не удалось отправить картинку ожидания")
+        msg = await bot.send_message(uid, caption_text, reply_markup=lobby_kb(uid, code, link))
+    game.lobby_msg = (uid, msg.message_id)
+
+
+@dp.callback_query(F.data.startswith("lobby|cancel|"))
+async def cb_lobby_cancel(cb: CallbackQuery):
+    code = cb.data.split("|")[2]
+    uid = cb.from_user.id
+    lang = L(uid)
+    async with locks.setdefault(code, asyncio.Lock()):
+        game = games.get(code)
+        if not game or len(game.players) >= 2 or game.players[0].id != uid:
+            await cb.answer(t(lang, "game_over_alert"), show_alert=True)
+            await safe_delete(cb.message.chat.id, cb.message.message_id)
+            return
+        await cb.answer()
+        await cleanup(game)
+    await send_final(uid, t(lang, "game_cancelled"))
 
 
 async def begin(game):
     """Раздача, стартовые сообщения и (если ходит бот) его первый ход."""
+    if game.lobby_msg:
+        await safe_delete(*game.lobby_msg)
+        game.lobby_msg = None
     game.start()
     first = game.attacker
     for p in humans(game):
@@ -687,22 +775,69 @@ async def run_bot(game):
         await refresh(game)
 
 
-async def join_game(message: Message, code: str):
-    uid = message.from_user.id
-    lang = L(uid)
-    game = games.get(code)
+async def reserve_join(user, code):
+    """Занимает место в чужой игре. Возвращает (игра, None) или (None, код ошибки)."""
+    uid = user.id
     if uid in user_game:
-        await message.answer(t(lang, "in_game_cmd"))
-        return
-    if not game or len(game.players) >= 2:
-        await message.answer(t(lang, "join_fail"))
-        return
-    game.players.append(Player(uid, nick(message.from_user)))
-    user_game[uid] = code
+        return None, "in_game"
+    async with locks.setdefault(code, asyncio.Lock()):
+        game = games.get(code)
+        if not game or len(game.players) >= 2:
+            return None, "not_found"
+        game.players.append(Player(uid, nick(user)))
+        user_game[uid] = code
     old = final_msg.pop(uid, None)
     if old:
         await safe_delete(uid, old)
-    await begin(game)
+    return game, None
+
+
+async def join_game(message: Message, code: str):
+    lang = L(message.from_user.id)
+    game, err = await reserve_join(message.from_user, code)
+    if err == "in_game":
+        await message.answer(t(lang, "in_game_cmd"))
+    elif err:
+        await message.answer(t(lang, "join_fail"))
+    else:
+        await begin(game)
+
+
+def is_awaiting_code(uid):
+    item = awaiting_code.get(uid)
+    if not item:
+        return False
+    if time.monotonic() - item[0] > 600:
+        awaiting_code.pop(uid, None)
+        return False
+    return True
+
+
+async def handle_code(message):
+    """Игрок нажал «Присоединиться» и прислал текст — ждём четыре цифры."""
+    uid = message.from_user.id
+    lang = L(uid)
+    prompt = awaiting_code[uid][1]
+    code = message.text.strip()
+    await safe_delete(uid, message.message_id)             # убираем набранный код из чата
+    err_key = None
+    if not re.fullmatch(r"\d{4}", code):
+        err_key = "join_bad_format"
+    else:
+        game, err = await reserve_join(message.from_user, code)
+        if err is None:
+            awaiting_code.pop(uid, None)
+            if prompt:
+                await safe_delete(uid, prompt)
+            await begin(game)
+            return
+        err_key = "in_game" if err == "in_game" else "join_not_found"
+    if prompt:                                             # ошибку показываем в том же сообщении
+        try:
+            await bot.edit_message_text(t(lang, err_key), chat_id=uid, message_id=prompt,
+                                        reply_markup=join_prompt_kb(uid))
+        except Exception:
+            pass
 
 
 @dp.message(Command("join"))
@@ -1030,6 +1165,8 @@ async def on_text(message: Message):
     uid = message.from_user.id
     if ADMIN_ID and uid == ADMIN_ID and message.reply_to_message:
         await relay_reply(message)
+    elif is_awaiting_code(uid):
+        await handle_code(message)
     elif ADMIN_ID and is_awaiting(uid):
         await deliver_feedback(message, message.text.strip())
 

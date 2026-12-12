@@ -54,10 +54,22 @@ TEXTS = {
         "in_game": "Вы уже в игре",
         "in_game_cmd": "Вы уже в игре. Чтобы выйти, отправьте /stop",
         "game_with_bot": "Играем с ботом: подкидной, {size} карт.",
-        "game_created": ("Игра создана: подкидной, {size} карт.\n\n"
-                         "Отправьте другу эту ссылку:\n{link}\n\n"
-                         "Или пусть он напишет боту: /join {code}\n\n"
-                         "Отменить: /stop"),
+        "friend_text": "Игра с другом. Что делаем?",
+        "btn_create": "➕ Создать игру",
+        "btn_join": "🔑 Присоединиться",
+        "join_prompt": "Введите код игры (4 цифры), который прислал друг:",
+        "join_bad_format": "Код — это 4 цифры. Попробуйте ещё раз:",
+        "join_not_found": "Игра с таким кодом не найдена или уже началась. Проверьте код и отправьте ещё раз:",
+        "lobby_caption": ("Игра создана: подкидной, {size} карт.\nКод: {code}\n\n"
+                          "Нажмите «Пригласить», чтобы отправить другу ссылку, или передайте ему код."),
+        "wait_title": "Ждём соперника…",
+        "wait_sub": "Подкидной · {size} карт",
+        "wait_code": "Код игры",
+        "btn_invite": "📨 Пригласить друга",
+        "btn_copy_link": "📋 Ссылка",
+        "btn_copy_code": "🔢 Код",
+        "btn_cancel_game": "❌ Отменить игру",
+        "invite_text": "Сыграем в подкидного дурака? Код игры: {code}",
         "join_usage": "Напишите код: /join 1234",
         "join_fail": "Игра не найдена или уже началась.",
         "not_in_game": "Вы сейчас не в игре.",
@@ -206,10 +218,22 @@ TEXTS = {
         "in_game": "You are already in a game",
         "in_game_cmd": "You are already in a game. Send /stop to leave it",
         "game_with_bot": "Playing against the bot: podkidnoy, {size} cards.",
-        "game_created": ("Game created: podkidnoy, {size} cards.\n\n"
-                         "Send this link to your friend:\n{link}\n\n"
-                         "Or ask them to message the bot: /join {code}\n\n"
-                         "Cancel: /stop"),
+        "friend_text": "Game with a friend. What do you want to do?",
+        "btn_create": "➕ Create a game",
+        "btn_join": "🔑 Join a game",
+        "join_prompt": "Enter the 4-digit game code your friend sent you:",
+        "join_bad_format": "The code is 4 digits. Please try again:",
+        "join_not_found": "No game with this code, or it has already started. Check the code and send it again:",
+        "lobby_caption": ("Game created: podkidnoy, {size} cards.\nCode: {code}\n\n"
+                          "Tap “Invite” to send your friend a link, or give them the code."),
+        "wait_title": "Waiting for opponent…",
+        "wait_sub": "Podkidnoy · {size} cards",
+        "wait_code": "Game code",
+        "btn_invite": "📨 Invite a friend",
+        "btn_copy_link": "📋 Link",
+        "btn_copy_code": "🔢 Code",
+        "btn_cancel_game": "❌ Cancel game",
+        "invite_text": "Want to play Podkidnoy Durak? Game code: {code}",
         "join_usage": "Send the code: /join 1234",
         "join_fail": "Game not found or already started.",
         "not_in_game": "You are not in a game right now.",

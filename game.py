@@ -75,6 +75,7 @@ class Game:
         self.warn_msg = None                # (chat_id, message_id) сообщения с отсчётом
         self.warn_left = None               # последнее показанное число секунд
         self.say_msg = {}                   # id игрока -> id сообщения с репликой соперника
+        self.lobby_msg = None               # (chat_id, message_id) сообщения «ждём соперника»
 
     # ---------- вспомогательное ----------
     @property
