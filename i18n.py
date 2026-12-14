@@ -55,6 +55,7 @@ TEXTS = {
         "in_game_cmd": "Вы уже в игре. Чтобы выйти, отправьте /stop",
         "game_with_bot": "Играем с ботом: подкидной, {size} карт.",
         "friend_text": "Игра с другом. Что делаем?",
+        "resume_notice": "♻️ Бот обновился — партия продолжается.",
         "btn_create": "➕ Создать игру",
         "btn_join": "🔑 Присоединиться",
         "join_prompt": "Введите код игры (4 цифры), который прислал друг:",
@@ -219,6 +220,7 @@ TEXTS = {
         "in_game_cmd": "You are already in a game. Send /stop to leave it",
         "game_with_bot": "Playing against the bot: podkidnoy, {size} cards.",
         "friend_text": "Game with a friend. What do you want to do?",
+        "resume_notice": "♻️ The bot was updated — your game goes on.",
         "btn_create": "➕ Create a game",
         "btn_join": "🔑 Join a game",
         "join_prompt": "Enter the 4-digit game code your friend sent you:",
@@ -351,3 +353,29 @@ TEXTS = {
         ),
     },
 }
+
+
+# Описание бота на пустом экране (до нажатия «Запустить») и краткое описание в профиле.
+# Бот сам выставляет их при запуске для каждого языка (картинка — только через @BotFather).
+BOT_ABOUT = {
+    "ru": {
+        "description": (
+            "Подкидной дурак в Telegram. Колода на 24, 36 или 52 карты. Можно играть с другом "
+            "по ссылке или против бота, если друзей рядом нет. Ходы приходят картинками, есть "
+            "рейтинг ELO с уровнями и таблица лучших.\n\n"
+            "Нажмите «Запустить» и выберите, с кем играть."
+        ),
+        "short": "Подкидной дурак: с другом по ссылке или против бота. 24, 36 и 52 карты.",
+    },
+    "en": {
+        "description": (
+            "Podkidnoy Durak in Telegram. A deck of 24, 36 or 52 cards. Play a friend via a link, "
+            "or take on the bot when nobody is around. Moves arrive as card pictures, with an ELO "
+            "rating, levels and a leaderboard.\n\n"
+            "Tap “Start” and choose who to play with."
+        ),
+        "short": "Podkidnoy Durak: with a friend by link or against the bot. 24, 36 and 52 cards.",
+    },
+}
+# Для каких языков Telegram показывать русский текст; для остальных (в том числе без перевода) — английский.
+ABOUT_RU_CODES = ("ru", "uk", "be", "kk")

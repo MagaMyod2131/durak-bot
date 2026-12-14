@@ -1,10 +1,12 @@
 import asyncio
+import json
 import logging
 import math
 import os
 import random
 import re
 import time
+import uuid
 from urllib.parse import quote
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
@@ -26,7 +28,7 @@ import notify
 from art import waiting_image
 from cards import card_image, render_board
 from game import Game, Player, cs, parse_card, sort_hand
-from i18n import card_label, detect_lang, t
+from i18n import ABOUT_RU_CODES, BOT_ABOUT, card_label, detect_lang, t
 from ranks import level_label, level_of, level_short, level_tag, stats_image
 
 logging.basicConfig(level=logging.INFO)
@@ -49,6 +51,10 @@ bg_tasks = set()
 
 awaiting_code = {}                                          # id пользователя -> (когда нажал, id сообщения-подсказки)
 
+INSTANCE_ID = uuid.uuid4().hex[:8]    # «имя» этой копии бота (нужно для замка при обновлении)
+persist_tasks = set()                 # фоновые записи партий в базу
+persist_locks = {}                    # код партии -> замок: записи идут строго по порядку
+
 TURN_TIMEOUT = int(os.environ.get("TURN_TIMEOUT", "180"))   # сек. на ход, потом поражение
 WARN_BEFORE = 30                                            # за сколько секунд начать отсчёт
 COUNTDOWN_STEP = 2                                          # как часто менять число (сек.)
@@ -70,17 +76,21 @@ def L(uid):
     return user_lang.get(uid, "ru")
 
 
-async def ensure_lang(user):
+async def load_lang(uid, code=None):
     """Загружает язык пользователя: сохранённый выбор, иначе язык его Telegram."""
-    if user.id in user_lang:
+    if uid in user_lang:
         return
     lang = None
     if db.enabled():
         try:
-            lang = await db.get_lang(user.id)
+            lang = await db.get_lang(uid)
         except Exception:
             logging.exception("Не удалось прочитать язык")
-    user_lang[user.id] = lang or detect_lang(getattr(user, "language_code", None))
+    user_lang[uid] = lang or detect_lang(code)
+
+
+async def ensure_lang(user):
+    await load_lang(user.id, getattr(user, "language_code", None))
 
 
 class LangMiddleware(BaseMiddleware):
@@ -385,6 +395,48 @@ async def refresh(game):
         m = await bot.send_photo(p.id, board_photo(game, p), caption=caption(game, p),
                                  reply_markup=keyboard(game, p))
         p.status_msg = m.message_id
+    save(game)
+
+
+def snapshot(game):
+    """Состояние партии + язык каждого игрока (язык из настроек Telegram иначе не сохраняется)."""
+    d = game.to_dict()
+    d["langs"] = {str(p.id): L(p.id) for p in humans(game)}
+    return json.dumps(d, ensure_ascii=False)
+
+
+def save(game):
+    """Сохраняет состояние партии в базу (в фоне), чтобы она пережила обновление бота."""
+    if not db.enabled() or games.get(game.id) is not game or game.finished:
+        return
+    data = snapshot(game)                                   # снимок делаем сразу
+    task = asyncio.create_task(_write_game(game.id, data))
+    persist_tasks.add(task)
+    task.add_done_callback(persist_tasks.discard)
+
+
+async def _write_game(code, data):
+    async with persist_locks.setdefault(code, asyncio.Lock()):      # записи идут по порядку
+        try:
+            await db.save_game(code, data)
+        except Exception:
+            logging.exception("Не удалось сохранить партию")
+
+
+def unsave(code):
+    if not db.enabled():
+        return
+    task = asyncio.create_task(_delete_game(code))
+    persist_tasks.add(task)
+    task.add_done_callback(persist_tasks.discard)
+
+
+async def _delete_game(code):
+    async with persist_locks.setdefault(code, asyncio.Lock()):
+        try:
+            await db.delete_game(code)
+        except Exception:
+            logging.exception("Не удалось удалить сохранённую партию")
 
 
 async def cleanup(game):
@@ -403,6 +455,7 @@ async def cleanup(game):
         game.lobby_msg = None
     games.pop(game.id, None)
     locks.pop(game.id, None)
+    unsave(game.id)
 
 
 # ---------- экран статистики ----------
@@ -705,6 +758,7 @@ async def cb_size(cb: CallbackQuery):
         logging.exception("Не удалось отправить картинку ожидания")
         msg = await bot.send_message(uid, caption_text, reply_markup=lobby_kb(uid, code, link))
     game.lobby_msg = (uid, msg.message_id)
+    save(game)
 
 
 @dp.callback_query(F.data.startswith("lobby|cancel|"))
@@ -984,6 +1038,7 @@ async def cb_say(cb: CallbackQuery):
     m = await bot.send_message(opp.id, t(ol, "say_line", name=me.name, phrase=t(ol, "say_" + key)))
     game.say_msg[opp.id] = m.message_id
     opp.msgs.append(m.message_id)
+    save(game)
     await cb.answer(t(lang, "say_sent"))
 
 
@@ -1237,6 +1292,7 @@ async def check_timeout(game):
                 game.warn_msg = (actor.id, msg.message_id)
                 game.warn_left = left
                 actor.msgs.append(msg.message_id)
+                save(game)
             except Exception:
                 logging.exception("Не удалось отправить предупреждение")
         elif game.warn_left - left >= COUNTDOWN_STEP:
@@ -1275,21 +1331,137 @@ COMMANDS = {
 }
 
 
+async def set_bot_texts():
+    """Описание бота на пустом экране и краткое описание — на русском и английском.
+    Английский — по умолчанию (для всех языков без перевода), русский — для ru/uk/be/kk."""
+    variants = [(None, "en")] + [(code, "ru") for code in ABOUT_RU_CODES]
+    for code, lang in variants:
+        try:
+            await bot.set_my_description(description=BOT_ABOUT[lang]["description"], language_code=code)
+            await bot.set_my_short_description(short_description=BOT_ABOUT[lang]["short"], language_code=code)
+        except Exception:
+            logging.exception("Не удалось обновить описание бота (%s)", code)
+
+
+async def acquire_lease(max_wait=90):
+    """Ждём, пока предыдущая копия бота остановится и отдаст «замок»,
+    чтобы две копии не работали одновременно и не разошлись в состоянии партий."""
+    for waited in range(max_wait):
+        try:
+            if await db.acquire_lease(INSTANCE_ID):
+                return True
+        except Exception:
+            logging.exception("Не удалось проверить замок")
+        if waited == 0:
+            logging.info("Ждём остановки предыдущей копии бота…")
+        await asyncio.sleep(1)
+    logging.warning("Замок не освободился за %s с — запускаемся без него", max_wait)
+    return False
+
+
+async def heartbeat_loop():
+    while True:
+        await asyncio.sleep(5)
+        try:
+            if not await db.heartbeat(INSTANCE_ID):
+                logging.error("Замок перехвачен другой копией бота")
+        except Exception:
+            logging.exception("Не удалось обновить замок")
+
+
+async def restore_games():
+    """Поднимает из базы партии, которые шли, когда бот остановился."""
+    restored = []
+    for code, raw in await db.load_games():
+        try:
+            data = json.loads(raw)
+            game = Game.from_dict(data)
+            for uid, lang in (data.get("langs") or {}).items():
+                user_lang.setdefault(int(uid), lang)
+        except Exception:
+            logging.exception("Не удалось восстановить партию %s", code)
+            await db.delete_game(code)
+            continue
+        if game.finished or not game.players or code in games:
+            await db.delete_game(code)
+            continue
+        games[code] = game
+        for p in humans(game):
+            user_game[p.id] = code
+            await load_lang(p.id)
+        restored.append(game)
+    if restored:
+        logging.info("Восстановлено партий: %s", len(restored))
+    return restored
+
+
+async def resume_game(game):
+    """Сообщает игрокам, что партия продолжается, и показывает свежее поле."""
+    if len(game.players) < 2:        # ждали друга: сообщение с кнопками осталось в чате
+        return
+    async with locks.setdefault(game.id, asyncio.Lock()):
+        if games.get(game.id) is not game:
+            return
+        game.touch()
+        for p in humans(game):
+            try:
+                msg = await bot.send_message(p.id, t(L(p.id), "resume_notice"))
+                p.msgs.append(msg.message_id)
+            except Exception:
+                logging.exception("Не удалось сообщить о продолжении партии")
+        await refresh(game)
+        await run_bot(game)
+
+
+async def shutdown():
+    """Перед остановкой дописываем в базу всё, что не успело записаться, и отдаём замок."""
+    for task in list(bg_tasks):
+        task.cancel()
+    if persist_tasks:
+        await asyncio.wait(list(persist_tasks), timeout=10)
+    if db.enabled():
+        for game in list(games.values()):
+            if game.finished:
+                continue
+            try:
+                await asyncio.wait_for(db.save_game(game.id, snapshot(game)), 5)
+            except Exception:
+                logging.exception("Не удалось сохранить партию при остановке")
+        try:
+            await db.release_lease(INSTANCE_ID)
+        except Exception:
+            logging.exception("Не удалось отдать замок")
+
+
 async def main():
     app = web.Application()
     app.router.add_get("/", health)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
-    await web.TCPSite(runner, "0.0.0.0", port).start()
+    await web.TCPSite(runner, "0.0.0.0", port).start()      # Render видит, что мы живы, и останавливает старую копию
     await db.init(os.environ.get("DATABASE_URL"))
+    restored = []
+    if db.enabled():
+        await acquire_lease()
+        spawn(heartbeat_loop())
+        try:
+            restored = await restore_games()
+        except Exception:
+            logging.exception("Не удалось восстановить партии")
     dp.message.outer_middleware(LangMiddleware())
     dp.callback_query.outer_middleware(LangMiddleware())
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS["ru"]])
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in COMMANDS["en"]],
                               language_code="en")
+    await set_bot_texts()
+    for game in restored:
+        spawn(resume_game(game))
     spawn(watchdog())
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await shutdown()
 
 
 if __name__ == "__main__":

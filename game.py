@@ -77,6 +77,42 @@ class Game:
         self.say_msg = {}                   # id игрока -> id сообщения с репликой соперника
         self.lobby_msg = None               # (chat_id, message_id) сообщения «ждём соперника»
 
+    # ---------- сохранение и восстановление (чтобы партия пережила перезапуск бота) ----------
+    def to_dict(self):
+        return {
+            "id": self.id, "size": self.size,
+            "players": [{"id": p.id, "name": p.name, "hand": p.hand, "status_msg": p.status_msg,
+                         "msgs": p.msgs, "cards_played": p.cards_played} for p in self.players],
+            "deck": self.deck, "trump": self.trump, "trump_card": self.trump_card,
+            "att": self.att, "table": self.table, "phase": self.phase, "limit": self.limit,
+            "finished": self.finished, "draw": self.draw,
+            "winner": self.players.index(self.winner) if self.winner is not None else None,
+            "warn_msg": self.warn_msg, "say_msg": self.say_msg, "lobby_msg": self.lobby_msg,
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        g = cls(d["id"], d["size"])
+        for pd in d["players"]:
+            p = Player(pd["id"], pd["name"])
+            p.hand = [tuple(c) for c in pd["hand"]]
+            p.status_msg = pd["status_msg"]
+            p.msgs = list(pd["msgs"])
+            p.cards_played = pd["cards_played"]
+            g.players.append(p)
+        g.deck = [tuple(c) for c in d["deck"]]
+        g.trump = d["trump"]
+        g.trump_card = tuple(d["trump_card"]) if d["trump_card"] else None
+        g.att, g.phase, g.limit = d["att"], d["phase"], d["limit"]
+        g.table = [[tuple(a), tuple(b) if b else None] for a, b in d["table"]]
+        g.finished, g.draw = d["finished"], d["draw"]
+        g.winner = g.players[d["winner"]] if d["winner"] is not None else None
+        g.warn_msg = tuple(d["warn_msg"]) if d["warn_msg"] else None
+        g.say_msg = {int(k): v for k, v in d["say_msg"].items()}
+        g.lobby_msg = tuple(d["lobby_msg"]) if d["lobby_msg"] else None
+        g.touch()          # время простоя начинается заново: пока бот обновлялся, игроки не виноваты
+        return g
+
     # ---------- вспомогательное ----------
     @property
     def vs_bot(self):

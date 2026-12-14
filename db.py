@@ -27,6 +27,16 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS active_games (
+    code       TEXT PRIMARY KEY,
+    data       JSONB NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS instance_lease (
+    id        INT PRIMARY KEY,
+    owner     TEXT,
+    heartbeat TIMESTAMPTZ
+);
 CREATE TABLE IF NOT EXISTS user_lang (
     user_id BIGINT PRIMARY KEY,
     lang    TEXT NOT NULL
@@ -268,3 +278,91 @@ async def count_users():
             return await c.fetchval("SELECT count(*) FROM users")
 
     return await _retry(run)
+
+
+# ---------- незавершённые партии (переживают перезапуск бота) ----------
+async def save_game(code, data_json):
+    if not pool:
+        return
+
+    async def run():
+        async with pool.acquire() as c:
+            await c.execute(
+                "INSERT INTO active_games (code, data) VALUES ($1, $2::jsonb) "
+                "ON CONFLICT (code) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+                code, data_json,
+            )
+
+    await _retry(run)
+
+
+async def delete_game(code):
+    if not pool:
+        return
+
+    async def run():
+        async with pool.acquire() as c:
+            await c.execute("DELETE FROM active_games WHERE code = $1", code)
+
+    await _retry(run)
+
+
+async def load_games():
+    """[(код, json-строка)] всех сохранённых партий."""
+    if not pool:
+        return []
+
+    async def run():
+        async with pool.acquire() as c:
+            return await c.fetch("SELECT code, data::text AS data FROM active_games")
+
+    return [(r["code"], r["data"]) for r in await _retry(run)]
+
+
+# ---------- «замок»: чтобы при обновлении одновременно не работали две копии бота ----------
+LEASE_SECONDS = 15
+
+
+async def acquire_lease(owner):
+    """True, если замок свободен, наш или давно не обновлялся."""
+    if not pool:
+        return True
+
+    async def run():
+        async with pool.acquire() as c:
+            got = await c.fetchval(
+                "INSERT INTO instance_lease (id, owner, heartbeat) VALUES (1, $1, now()) "
+                "ON CONFLICT (id) DO UPDATE SET owner = $1, heartbeat = now() "
+                "WHERE instance_lease.owner IS NULL OR instance_lease.owner = $1 "
+                "OR instance_lease.heartbeat < now() - make_interval(secs => $2) "
+                "RETURNING owner",
+                owner, float(LEASE_SECONDS),
+            )
+            return got is not None
+
+    return await _retry(run)
+
+
+async def heartbeat(owner):
+    """Подтверждает, что копия жива. False — замок уже у другой копии."""
+    if not pool:
+        return True
+
+    async def run():
+        async with pool.acquire() as c:
+            return await c.fetchval(
+                "UPDATE instance_lease SET heartbeat = now() WHERE id = 1 AND owner = $1 RETURNING id", owner
+            ) is not None
+
+    return await _retry(run)
+
+
+async def release_lease(owner):
+    if not pool:
+        return
+
+    async def run():
+        async with pool.acquire() as c:
+            await c.execute("UPDATE instance_lease SET owner = NULL WHERE id = 1 AND owner = $1", owner)
+
+    await _retry(run)
